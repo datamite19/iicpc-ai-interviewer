@@ -1,0 +1,26 @@
+# Official starter kit (kept locally, excluded from submission repo)
+starter-kit/
+
+# Harness run outputs
+runs/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Local downloaded GGUF models & caches (Docker bakes pinned weights at build time)
+models/
+*.gguf
+.cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/

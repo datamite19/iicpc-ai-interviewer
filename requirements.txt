@@ -1,0 +1,4 @@
+# Exact pinned dependencies for deterministic execution.
+# Note: Local LLM inference dependencies (e.g., llama-cpp-python) will be
+# pinned after Milestone 4 T4 GPU benchmarking is approved.
+jsonschema==4.23.0

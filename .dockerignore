@@ -1,0 +1,16 @@
+# Exclude starter kit, runs, git metadata, tests, and local caches from Docker build context
+starter-kit/
+runs/
+.git/
+.gitignore
+.dockerignore
+tests/
+notebooks/
+docs/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+RESEARCH.md
+SOLUTION.md

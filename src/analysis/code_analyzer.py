@@ -1,0 +1,481 @@
+"""Deterministic parsers for resumes, JDs, and code-vs-docs repository inspection."""
+
+import ast
+from dataclasses import dataclass, field
+import re
+from typing import Dict, List, Optional, Tuple
+
+from src.evidence.registry import EvidenceRegistry, normalize_whitespace
+from src.forensics.repo_forensics import BuildForensics, RepoForensics
+
+
+_BULLET_RE = re.compile(r"[-*\u2022][ \t]+(\S.*)")
+_HEADING_RE = re.compile(r"(#+)[ \t]+(\S.*)")
+_TITLE_END_RE = re.compile(r"\s+[-|\u2013\u2014]+(?:\s+|$)")
+_UNCHECKED_TODO_RE = re.compile(r"^\s*[-*]\s+\[\s\]\s+(.+)$")
+_CHECKED_TODO_RE = re.compile(r"^\s*[-*]\s+\[[xX]\]\s+(.+)$")
+_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "using", "only",
+    "your", "have", "each", "when", "what", "which", "about", "you", "can", "are",
+    "built", "wrote", "added", "used", "own", "one", "two", "all", "not", "but",
+})
+
+
+@dataclass
+class JDRequirement:
+    """One concrete requirement extracted from job_description.md."""
+
+    text: str
+    quote: str
+    tier: str  # "must_have", "nice_to_have", or "general"
+    keywords: List[str]
+
+
+@dataclass
+class ResumeProject:
+    """Project matched from resume text to a candidate repository."""
+
+    name: str
+    repo: Optional[str]
+    claims: List[Tuple[str, str]]  # list of (clean_claim_text, exact_resume_line_quote)
+
+
+@dataclass
+class CodeUnit:
+    """A parsed source or test file span on main."""
+
+    path: str
+    category: str  # "source", "test", "config_build", "docs", "other"
+    line_count: int
+    imports: List[str]
+    symbols: List[str]
+    summary_span: Tuple[int, int]
+
+
+@dataclass
+class ProjectAnalysis:
+    """Complete deterministic analysis of one project."""
+
+    name: str
+    repo: Optional[str]
+    overview: str
+    relevance_text: str
+    relevance_score: float
+    build_status: str
+    claims: List[Dict[str, object]]
+    statements: List[Dict[str, object]]
+    code_units: List[CodeUnit]
+    readme_unchecked_todos: List[str]
+    source_tokens: set
+    primary_code_evidence: List[Dict[str, object]]
+    forensics: Optional[RepoForensics] = None
+    build: Optional[BuildForensics] = None
+
+
+def _bullet_text(line: str) -> Optional[str]:
+    m = _BULLET_RE.fullmatch(line.strip())
+    return m.group(1) if m else None
+
+
+def _collect_bullets(lines: List[str]) -> List[str]:
+    items: List[str] = []
+    wrapped = False
+    for line in lines:
+        if _bullet_text(line) is not None:
+            items.append(line.strip())
+            wrapped = True
+        elif wrapped and line[:1] in (" ", "\t") and line.strip():
+            items[-1] += " " + line.strip()
+        else:
+            wrapped = False
+    return items
+
+
+def _keywords(text: str) -> List[str]:
+    tokens = re.findall(r"[A-Za-z0-9_+#.-]{2,}", text.lower())
+    return [t for t in tokens if t not in _STOPWORDS and len(t) >= 2]
+
+
+def extract_jd_requirements(jd_text: str) -> List[JDRequirement]:
+    """Extract concrete requirements and exact JD quotes with tier metadata."""
+    lines = jd_text.splitlines()
+    reqs: List[JDRequirement] = []
+    in_req = False
+    req_level = 99
+    current_tier = "general"
+    section_lines: List[Tuple[str, str]] = []
+    has_req_heading = False
+
+    for line in lines:
+        stripped = line.strip()
+        heading = _HEADING_RE.fullmatch(stripped)
+        if heading:
+            lvl = len(heading.group(1))
+            title = heading.group(2).lower()
+            if in_req and lvl <= req_level:
+                in_req = False
+            if not in_req and title.startswith("requirements"):
+                in_req = True
+                req_level = lvl
+                has_req_heading = True
+                current_tier = "general"
+            continue
+        if in_req:
+            low = stripped.lower()
+            if low.startswith("must have"):
+                current_tier = "must_have"
+            elif low.startswith("nice to have"):
+                current_tier = "nice_to_have"
+            else:
+                section_lines.append((line, current_tier))
+
+    if not has_req_heading:
+        for b in _collect_bullets(lines):
+            clean = _bullet_text(b) or b
+            reqs.append(JDRequirement(text=clean, quote=b, tier="general", keywords=_keywords(clean)))
+        return reqs
+
+    # Preserve tier per bullet
+    buf_lines: List[str] = []
+    buf_tiers: List[str] = []
+    wrapped = False
+    for raw_line, tier in section_lines:
+        if _bullet_text(raw_line) is not None:
+            buf_lines.append(raw_line.strip())
+            buf_tiers.append(tier)
+            wrapped = True
+        elif wrapped and raw_line[:1] in (" ", "\t") and raw_line.strip():
+            buf_lines[-1] += " " + raw_line.strip()
+        else:
+            wrapped = False
+
+    for raw_b, tier in zip(buf_lines, buf_tiers):
+        clean = _bullet_text(raw_b) or raw_b
+        reqs.append(JDRequirement(text=clean, quote=raw_b, tier=tier, keywords=_keywords(clean)))
+    return reqs
+
+
+def match_resume_projects(resume_text: str, repos: List[Dict[str, str]]) -> List[ResumeProject]:
+    """Match resume project sections and bullets to supplied repositories."""
+    lines = resume_text.splitlines()
+    matched: List[ResumeProject] = []
+    used_names: set = set()
+
+    for repo in repos:
+        url = repo.get("url", "")
+        bare_url = re.sub(r"^https?://", "", url)
+        url_re = re.compile(
+            r"(?:" + re.escape(url) + r"|" + re.escape(bare_url) + r")(?![\w-])"
+        )
+        found_idx: Optional[int] = None
+        match_start = 0
+        for idx, line in enumerate(lines):
+            m = url_re.search(line)
+            if m:
+                found_idx = idx
+                match_start = m.start()
+                break
+
+        if found_idx is None:
+            name_re = re.compile(r"\b" + re.escape(repo["name"]) + r"\b", re.I)
+            for idx, line in enumerate(lines):
+                if idx > 1 and name_re.search(line):
+                    found_idx = idx
+                    match_start = 0
+                    break
+
+        if found_idx is not None:
+            title = lines[found_idx][:match_start].strip()
+            if not title and found_idx > 0:
+                title = lines[found_idx - 1].strip()
+            name = _TITLE_END_RE.split(title)[0].strip(" \t:(") or repo["name"]
+            below: List[str] = []
+            for following in lines[found_idx + 1 :]:
+                is_wrapped = bool(below) and following[:1] in (" ", "\t") and bool(following.strip())
+                if _bullet_text(following) is None and not is_wrapped:
+                    if not following.strip() and not below:
+                        continue
+                    break
+                below.append(following)
+            raw_bullets = _collect_bullets(below)
+            claims = [(_bullet_text(b) or b, b) for b in raw_bullets]
+        else:
+            name = repo["name"]
+            claims = []
+
+        while name in used_names:
+            name = f"{name} ({repo['name']})"
+        used_names.add(name)
+        matched.append(ResumeProject(name=name, repo=repo["name"], claims=claims))
+
+    return matched
+
+
+def _classify_path(path: str) -> str:
+    low = path.lower()
+    name = low.rsplit("/", 1)[-1]
+    if low.startswith("test") or "/test" in low or name.startswith("test_") or name.endswith("_test.py") or ".test." in name or "testrunner" in name:
+        return "test"
+    if low.endswith((".md", ".txt", ".rst")) or name in ("license", "copying"):
+        return "docs"
+    if name in ("makefile", "dockerfile", "package.json", "pyproject.toml", "build.sh", "cmakelists.txt") or name.endswith((".json", ".yml", ".yaml", ".toml", ".sql")):
+        return "config_build"
+    if low.endswith((".py", ".js", ".ts", ".java", ".c", ".cpp", ".cc", ".h", ".hpp", ".go", ".rs")):
+        return "source"
+    return "other"
+
+
+def _extract_symbols(rel_path: str, content: str) -> Tuple[List[str], List[str]]:
+    imports: List[str] = []
+    symbols: List[str] = []
+    low = rel_path.lower()
+
+    if low.endswith(".py"):
+        try:
+            tree = ast.parse(content)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imports.extend(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imports.append(node.module)
+                elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    symbols.append(node.name)
+            return imports, symbols
+        except SyntaxError:
+            pass
+
+    for line in content.splitlines():
+        s = line.strip()
+        if m := re.match(r"^(?:import|from)\s+([A-Za-z0-9_.*]+)", s):
+            imports.append(m.group(1))
+        elif m := re.match(r'^#include\s+[<"]([^>"]+)[>"]', s):
+            imports.append(m.group(1))
+        elif m := re.match(r"^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_]+)", s):
+            symbols.append(m.group(1))
+        elif m := re.match(r"^(?:public|private|protected)?\s*(?:class|interface|struct|enum)\s+([A-Za-z0-9_]+)", s):
+            symbols.append(m.group(1))
+
+    return imports, symbols
+
+
+def _verify_claim_deterministically(
+    claim_text: str,
+    source_tokens: set,
+    source_blob_lower: str,
+    readme_todos: List[str],
+    code_units: List[CodeUnit],
+    forensics: RepoForensics,
+    build: Optional[BuildForensics],
+    registry: EvidenceRegistry,
+    repo_name: str,
+    resume_quote: str,
+) -> Tuple[str, List[Dict[str, object]]]:
+    """Conservative claim verification separating source code from README TODOs."""
+    ev: List[Dict[str, object]] = []
+    r_ev = registry.make_resume_evidence(resume_quote)
+    if r_ev:
+        ev.append(r_ev)
+
+    claim_kws = _keywords(claim_text)
+    # 1. Check explicit unchecked TODO contradiction (e.g., technology claimed as built but listed as [ ] TODO and absent in source)
+    for todo in readme_todos:
+        todo_kws = set(_keywords(todo))
+        overlap = set(claim_kws) & todo_kws
+        distinctive = [w for w in overlap if w not in source_tokens and w not in source_blob_lower]
+        if distinctive and len(overlap) >= 2:
+            # Cite the README TODO lines as code evidence + resume quote
+            for unit in code_units:
+                if unit.path.lower() == "readme.md":
+                    blob = registry.read_blob(repo_name, unit.path)
+                    for ln_no, ln in enumerate(blob.splitlines(), 1):
+                        if todo[:30].lower() in normalize_whitespace(ln).lower():
+                            c_ev = registry.make_code_evidence(repo_name, unit.path, ln_no, ln_no)
+                            if c_ev:
+                                ev.append(c_ev)
+                            break
+            filtered = registry.filter_valid(ev)
+            if any(e.get("type") in ("code", "commit", "build") for e in filtered):
+                return "contradicted", filtered
+
+    # 2. Check numeric test count claim vs build/run output (only if run succeeded and exact count extracted)
+    test_claim_m = re.search(r"\b(\d+)\s+(?:unit\s+)?tests?\b", claim_text, re.I)
+    if test_claim_m and build and build.observed_test_count is not None:
+        claimed_n = int(test_claim_m.group(1))
+        b_ev = registry.make_build_evidence(repo_name, build.summary_quote)
+        if b_ev:
+            ev.append(b_ev)
+        if claimed_n == build.observed_test_count:
+            return "verified", registry.filter_valid(ev)
+
+    # 3. Check implementation corroboration strictly in source/test units (NOT README)
+    matched_units: List[Tuple[int, CodeUnit]] = []
+    for unit in code_units:
+        if unit.category not in ("source", "test", "config_build"):
+            continue
+        blob_low = registry.read_blob(repo_name, unit.path).lower()
+        hits = sum(1 for kw in set(claim_kws) if kw in blob_low)
+        if hits >= 2:
+            matched_units.append((hits, unit))
+
+    if matched_units:
+        matched_units.sort(key=lambda x: (-x[0], x[1].path))
+        top_unit = matched_units[0][1]
+        c_ev = registry.make_code_evidence(repo_name, top_unit.path, top_unit.summary_span[0], top_unit.summary_span[1])
+        if c_ev:
+            ev.append(c_ev)
+        if len(ev) >= 2:
+            return "verified", registry.filter_valid(ev)
+
+    return "unverifiable", registry.filter_valid(ev)
+
+
+def analyze_project_code(
+    resume_project: ResumeProject,
+    forensics: RepoForensics,
+    build: Optional[BuildForensics],
+    jd_reqs: List[JDRequirement],
+    registry: EvidenceRegistry,
+) -> ProjectAnalysis:
+    """Inspect source/test/doc files on main and align with resume & JD."""
+    repo = forensics.repo
+    paths = registry.repo_files(repo)
+    code_units: List[CodeUnit] = []
+    readme_todos: List[str] = []
+    source_tokens: set = set()
+    source_chunks: List[str] = []
+
+    for rel in paths:
+        cat = _classify_path(rel)
+        blob = registry.read_blob(repo, rel)
+        lcount = registry.line_count(repo, rel)
+        imports, symbols = _extract_symbols(rel, blob) if cat in ("source", "test") else ([], [])
+        span = (1, min(max(lcount, 1), 25)) if lcount > 0 else (1, 1)
+        code_units.append(CodeUnit(
+            path=rel,
+            category=cat,
+            line_count=lcount,
+            imports=imports,
+            symbols=symbols,
+            summary_span=span,
+        ))
+        if cat == "docs" and rel.lower().endswith("readme.md"):
+            for line in blob.splitlines():
+                if m := _UNCHECKED_TODO_RE.match(line):
+                    readme_todos.append(normalize_whitespace(m.group(1)))
+        elif cat in ("source", "test", "config_build"):
+            source_chunks.append(blob.lower())
+            source_tokens.update(re.findall(r"[a-z0-9_]+", blob.lower()))
+
+    source_blob_lower = "\n".join(source_chunks)
+
+    # Primary evidence anchors (commit + first source/readme code span)
+    primary_ev: List[Dict[str, object]] = []
+    if forensics.head_sha:
+        cm_ev = registry.make_commit_evidence(repo, forensics.head_sha)
+        if cm_ev:
+            primary_ev.append(cm_ev)
+
+    prioritized_units = sorted(
+        [u for u in code_units if u.line_count > 0],
+        key=lambda u: (0 if u.category == "source" else 1 if u.category == "config_build" else 2, u.path),
+    )
+    if prioritized_units:
+        u0 = prioritized_units[0]
+        c_ev = registry.make_code_evidence(repo, u0.path, 1, min(u0.line_count, 10))
+        if c_ev:
+            primary_ev.append(c_ev)
+
+    # Verify claims
+    claim_entries: List[Dict[str, object]] = []
+    for clean_claim, raw_quote in resume_project.claims:
+        status, c_ev = _verify_claim_deterministically(
+            clean_claim, source_tokens, source_blob_lower, readme_todos,
+            code_units, forensics, build, registry, repo, raw_quote,
+        )
+        claim_entries.append({"claim": clean_claim, "status": status, "evidence": c_ev})
+
+    # Compute JD relevance score strictly from source/test/config tokens + commit/build facts
+    req_matches = 0
+    matched_req_labels: List[str] = []
+    for req in jd_reqs:
+        hits = sum(1 for kw in set(req.keywords) if kw in source_tokens or kw in source_blob_lower)
+        if hits >= 2 or (len(req.keywords) <= 2 and hits >= 1):
+            req_matches += 1
+            matched_req_labels.append(req.text.split(":", 1)[0][:40])
+    rel_score = round(req_matches / max(len(jd_reqs), 1), 3)
+    if matched_req_labels:
+        rel_text = f"Matches {req_matches}/{len(jd_reqs)} JD requirements in source/config ({', '.join(matched_req_labels[:3])})."
+    else:
+        rel_text = f"Low direct overlap with JD requirements ({req_matches}/{len(jd_reqs)} matched in source code)."
+
+    # Build source-cited statements for brief
+    statements: List[Dict[str, object]] = []
+    if forensics.head_sha:
+        cm_ev = registry.make_commit_evidence(repo, forensics.head_sha)
+        if cm_ev:
+            author_desc = (
+                f"{len(forensics.authors)} authors ({forensics.candidate_commit_count}/{forensics.total_commits} commits match candidate)"
+                if forensics.is_multi_author
+                else f"single author ({forensics.total_commits} commits over {forensics.active_span_days} day(s))"
+            )
+            statements.append({
+                "text": f"Branch main has {forensics.total_commits} commit(s) ({author_desc}); HEAD is {forensics.head_sha[:10]}.",
+                "evidence": [cm_ev],
+            })
+
+    src_count = sum(1 for u in code_units if u.category == "source")
+    test_count = sum(1 for u in code_units if u.category == "test")
+    if prioritized_units:
+        u0 = prioritized_units[0]
+        c_ev = registry.make_code_evidence(repo, u0.path, 1, min(u0.line_count, 10))
+        if c_ev:
+            statements.append({
+                "text": f"Repository contains {len(paths)} files on main ({src_count} source, {test_count} test); entry inspected at {u0.path}.",
+                "evidence": registry.filter_valid([c_ev] + primary_ev[:1]),
+            })
+
+    if build is not None:
+        b_ev = registry.make_build_evidence(repo, build.summary_quote)
+        if b_ev:
+            run_part = (
+                f"run exit code {build.run_exit_code}"
+                if build.run_exit_code is not None
+                else "not executed because build failed"
+            )
+            statements.append({
+                "text": f"Build status is {build.build_status} (build exit code {build.build_exit_code}; {run_part}).",
+                "evidence": [b_ev],
+            })
+
+    if readme_todos:
+        for u in code_units:
+            if u.path.lower().endswith("readme.md") and u.line_count > 0:
+                c_ev = registry.make_code_evidence(repo, u.path, 1, u.line_count)
+                if c_ev:
+                    statements.append({
+                        "text": f"README.md lists {len(readme_todos)} unchecked TODO item(s), indicating unimplemented roadmap features.",
+                        "evidence": [c_ev],
+                    })
+                break
+
+    overview = (
+        f"Repository {repo} has {src_count} source file(s), {test_count} test file(s), "
+        f"and {forensics.total_commits} commit(s) on main."
+    )
+
+    return ProjectAnalysis(
+        name=resume_project.name,
+        repo=repo,
+        overview=overview,
+        relevance_text=rel_text,
+        relevance_score=rel_score,
+        build_status=build.build_status if build else "unknown",
+        claims=claim_entries,
+        statements=statements,
+        code_units=code_units,
+        readme_unchecked_todos=readme_todos,
+        source_tokens=source_tokens,
+        primary_code_evidence=registry.filter_valid(primary_ev),
+        forensics=forensics,
+        build=build,
+    )
