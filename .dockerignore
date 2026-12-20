@@ -5,6 +5,7 @@ runs/
 .gitignore
 .dockerignore
 tests/
+benchmarks/
 notebooks/
 docs/
 __pycache__/

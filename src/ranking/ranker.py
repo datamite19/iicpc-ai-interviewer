@@ -3,11 +3,11 @@
 from typing import Dict, List, Tuple
 
 
-_VERDICT_TIER = {
-    "Author": 2,
-    "Inconclusive": 1,
-    "Not Author": 0,
-}
+_WEIGHT_JOB_FIT = 0.45
+_WEIGHT_OWNERSHIP = 0.30
+_WEIGHT_UNDERSTANDING_DESIGN = 0.15
+_WEIGHT_PROJECT_AUTHORSHIP = 0.05
+_AUTHOR_CONFIDENCE_BONUS = 0.05
 
 
 def _safe_level(obj: object) -> float:
@@ -19,45 +19,66 @@ def _safe_level(obj: object) -> float:
 
 
 def _score_report(candidate_id: str, report: Dict[str, object]) -> Tuple[Tuple[float, ...], str]:
-    """Compute a deterministic lexicographic/weighted score tuple and 1-line reason."""
+    """Compute a deterministic, fairness-preserving score tuple and 1-line reason.
+
+    Design guarantees:
+    1. Only explicit ``Not Author`` verdicts enter the disqualified tier.
+    2. ``Inconclusive`` is never treated as ``Not Author`` and carries no harsh
+       automatic cliff; verified ``Author`` receives only a modest confidence
+       bonus (+0.05) when evidence levels are otherwise comparable.
+    3. Uses project authorship *ratio* rather than raw project count so longer
+       resumes or extra projects do not inflate rank.
+    """
+    _ = candidate_id
     verdict = str(report.get("verdict", "Inconclusive"))
-    v_tier = _VERDICT_TIER.get(verdict, 1)
+    is_not_disqualified = 0.0 if verdict == "Not Author" else 1.0
 
     projects = report.get("projects") if isinstance(report.get("projects"), list) else []
+    total_projects = max(len(projects), 1)
     author_projects = sum(1 for p in projects if isinstance(p, dict) and p.get("verdict") == "Author")
     not_author_projects = sum(1 for p in projects if isinstance(p, dict) and p.get("verdict") == "Not Author")
+    author_ratio = author_projects / total_projects
+    not_author_ratio = not_author_projects / total_projects
 
     skills = report.get("skills") if isinstance(report.get("skills"), dict) else {}
-    ownership_lvl = _score_level = _safe_level(skills.get("ownership"))
+    ownership_lvl = _safe_level(skills.get("ownership"))
     understanding_lvl = _safe_level(skills.get("understanding"))
     design_lvl = _safe_level(skills.get("design_reasoning"))
 
     job_fit = report.get("job_fit") if isinstance(report.get("job_fit"), list) else []
     assessed_jf = [_safe_level(e) for e in job_fit if isinstance(e, dict) and e.get("level") is not None]
-    mean_jf = round(sum(assessed_jf) / len(job_fit), 4) if job_fit else 0.0
-    total_jf = sum(assessed_jf)
+    mean_jf = sum(assessed_jf) / len(job_fit) if job_fit else 0.0
 
-    # Prioritise: 1) verdict tier (Author > Inconclusive > Not Author),
-    # 2) verified ownership, 3) mean job-fit across JD requirements,
-    # 4) understanding + design reasoning, 5) authored projects, deterministic id tie-break.
+    confidence_bonus = _AUTHOR_CONFIDENCE_BONUS if verdict == "Author" else 0.0
+    composite = round(
+        _WEIGHT_JOB_FIT * (mean_jf / 4.0)
+        + _WEIGHT_OWNERSHIP * (ownership_lvl / 4.0)
+        + _WEIGHT_UNDERSTANDING_DESIGN * ((understanding_lvl + design_lvl) / 8.0)
+        + _WEIGHT_PROJECT_AUTHORSHIP * author_ratio
+        + confidence_bonus
+        - 0.25 * not_author_ratio,
+        6,
+    )
+
     key = (
-        float(v_tier),
+        is_not_disqualified,
+        composite,
         ownership_lvl,
-        mean_jf,
-        total_jf,
+        round(mean_jf, 4),
         understanding_lvl + design_lvl,
-        float(author_projects - not_author_projects),
     )
 
     if verdict == "Inconclusive":
         reason = (
-            f"Verdict is Inconclusive (requires further verification; not treated as Not Author): "
-            f"ownership={ownership_lvl:g}, mean job_fit={mean_jf:.2f} across {len(job_fit)} requirement(s)."
+            f"Score={composite:.3f}; Verdict is Inconclusive (treated fairly, not as Not Author; "
+            f"uncertainty in unverified areas): ownership={ownership_lvl:g}, "
+            f"mean job_fit={mean_jf:.2f} across {len(job_fit)} requirement(s)."
         )
     else:
         reason = (
-            f"Verdict={verdict}, ownership={ownership_lvl:g}, understanding={understanding_lvl:g}, "
-            f"design_reasoning={design_lvl:g}, mean job_fit={mean_jf:.2f}."
+            f"Score={composite:.3f}; Verdict={verdict}, ownership={ownership_lvl:g}, "
+            f"understanding={understanding_lvl:g}, design_reasoning={design_lvl:g}, "
+            f"mean job_fit={mean_jf:.2f}."
         )
     reason_one_line = " ".join(reason.splitlines()).strip()
     return key, reason_one_line
@@ -70,17 +91,16 @@ def rank_candidates_deterministic(
     """Deterministically rank candidates from best fit to worst fit using report evidence."""
     _ = job_description_path  # Same JD verified by harness; criteria encoded in report.job_fit
     scored = []
-    for idx, entry in enumerate(reports):
+    for entry in reports:
         cid = str(entry["candidate"])
         report = entry.get("report") if isinstance(entry.get("report"), dict) else {}
         score_key, reason = _score_report(cid, report)
-        # Deterministic tie-breaking: reverse candidate_id order only if exact ties occur
-        scored.append((score_key, cid, idx, reason))
+        scored.append((score_key, cid, reason))
 
     scored.sort(key=lambda item: ([-x for x in item[0]], item[1]))
     return {
         "ranking": [
             {"candidate": cid, "reason": reason}
-            for _score, cid, _idx, reason in scored
+            for _score, cid, reason in scored
         ]
     }

@@ -96,6 +96,10 @@ def _keywords(text: str) -> List[str]:
     return [t for t in tokens if t not in _STOPWORDS and len(t) >= 2]
 
 
+_REQ_HEADING_PREFIXES = ("requirements", "qualifications", "what we look for", "skills required")
+_TODO_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(?:todo|to-do|roadmap|planned|future|upcoming)\b", re.I)
+
+
 def extract_jd_requirements(jd_text: str) -> List[JDRequirement]:
     """Extract concrete requirements and exact JD quotes with tier metadata."""
     lines = jd_text.splitlines()
@@ -114,7 +118,7 @@ def extract_jd_requirements(jd_text: str) -> List[JDRequirement]:
             title = heading.group(2).lower()
             if in_req and lvl <= req_level:
                 in_req = False
-            if not in_req and title.startswith("requirements"):
+            if not in_req and any(title.startswith(p) for p in _REQ_HEADING_PREFIXES):
                 in_req = True
                 req_level = lvl
                 has_req_heading = True
@@ -155,11 +159,15 @@ def extract_jd_requirements(jd_text: str) -> List[JDRequirement]:
     return reqs
 
 
+_SECTION_HEADER_RE = re.compile(r"^(?:EDUCATION|SKILLS|PROJECTS|EXPERIENCE|WORK EXPERIENCE|ACHIEVEMENTS|ACTIVITIES|CERTIFICATIONS|PUBLICATIONS)\b")
+
+
 def match_resume_projects(resume_text: str, repos: List[Dict[str, str]]) -> List[ResumeProject]:
-    """Match resume project sections and bullets to supplied repositories."""
+    """Match resume project sections to supplied repos and detect unlinked resume projects."""
     lines = resume_text.splitlines()
     matched: List[ResumeProject] = []
     used_names: set = set()
+    claimed_line_indices: set = set()
 
     for repo in repos:
         url = repo.get("url", "")
@@ -185,18 +193,21 @@ def match_resume_projects(resume_text: str, repos: List[Dict[str, str]]) -> List
                     break
 
         if found_idx is not None:
+            claimed_line_indices.add(found_idx)
             title = lines[found_idx][:match_start].strip()
             if not title and found_idx > 0:
                 title = lines[found_idx - 1].strip()
+                claimed_line_indices.add(found_idx - 1)
             name = _TITLE_END_RE.split(title)[0].strip(" \t:(") or repo["name"]
             below: List[str] = []
-            for following in lines[found_idx + 1 :]:
+            for offset, following in enumerate(lines[found_idx + 1 :], 1):
                 is_wrapped = bool(below) and following[:1] in (" ", "\t") and bool(following.strip())
                 if _bullet_text(following) is None and not is_wrapped:
                     if not following.strip() and not below:
                         continue
                     break
                 below.append(following)
+                claimed_line_indices.add(found_idx + offset)
             raw_bullets = _collect_bullets(below)
             claims = [(_bullet_text(b) or b, b) for b in raw_bullets]
         else:
@@ -208,13 +219,66 @@ def match_resume_projects(resume_text: str, repos: List[Dict[str, str]]) -> List
         used_names.add(name)
         matched.append(ResumeProject(name=name, repo=repo["name"], claims=claims))
 
+    # Detect additional projects listed under PROJECTS section without a supplied repository
+    in_projects = False
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if _SECTION_HEADER_RE.match(stripped):
+            in_projects = stripped.startswith("PROJECTS")
+            idx += 1
+            continue
+        if in_projects and idx not in claimed_line_indices and stripped and _bullet_text(lines[idx]) is None:
+            # Skip standalone URL lines already handled or stray dates
+            if not re.match(r"^https?://", stripped):
+                proj_title = _TITLE_END_RE.split(stripped)[0].strip(" \t:(")
+                below = []
+                j = idx + 1
+                while j < len(lines):
+                    if j in claimed_line_indices:
+                        break
+                    nxt = lines[j]
+                    if _SECTION_HEADER_RE.match(nxt.strip()):
+                        break
+                    if re.match(r"^https?://", nxt.strip()) and not below:
+                        j += 1
+                        continue
+                    is_wrapped = bool(below) and nxt[:1] in (" ", "\t") and bool(nxt.strip())
+                    if _bullet_text(nxt) is None and not is_wrapped:
+                        if not nxt.strip() and not below:
+                            j += 1
+                            continue
+                        break
+                    below.append(nxt)
+                    j += 1
+                if below and proj_title:
+                    raw_bullets = _collect_bullets(below)
+                    claims = [(_bullet_text(b) or b, b) for b in raw_bullets]
+                    while proj_title in used_names:
+                        proj_title = f"{proj_title} (no-repo)"
+                    used_names.add(proj_title)
+                    matched.append(ResumeProject(name=proj_title, repo=None, claims=claims))
+                    idx = j
+                    continue
+        idx += 1
+
     return matched
 
 
 def _classify_path(path: str) -> str:
     low = path.lower()
     name = low.rsplit("/", 1)[-1]
-    if low.startswith("test") or "/test" in low or name.startswith("test_") or name.endswith("_test.py") or ".test." in name or "testrunner" in name:
+    if (
+        low.startswith("test")
+        or "/test" in low
+        or "/__tests__/" in low
+        or name.startswith("test_")
+        or name in ("tests.py", "test.py")
+        or name.endswith(("_test.py", "_test.go", "test.java", "tests.java"))
+        or ".test." in name
+        or ".spec." in name
+        or "testrunner" in name
+    ):
         return "test"
     if low.endswith((".md", ".txt", ".rst")) or name in ("license", "copying"):
         return "docs"
@@ -285,7 +349,7 @@ def _verify_claim_deterministically(
         if distinctive and len(overlap) >= 2:
             # Cite the README TODO lines as code evidence + resume quote
             for unit in code_units:
-                if unit.path.lower() == "readme.md":
+                if unit.path.lower().endswith(("readme.md", "todo.md")):
                     blob = registry.read_blob(repo_name, unit.path)
                     for ln_no, ln in enumerate(blob.splitlines(), 1):
                         if todo[:30].lower() in normalize_whitespace(ln).lower():
@@ -298,14 +362,17 @@ def _verify_claim_deterministically(
                 return "contradicted", filtered
 
     # 2. Check numeric test count claim vs build/run output (only if run succeeded and exact count extracted)
-    test_claim_m = re.search(r"\b(\d+)\s+(?:unit\s+)?tests?\b", claim_text, re.I)
+    test_claim_m = re.search(r"\b(\d+)\s+(?:[A-Za-z0-9_.-]+\s+){0,2}tests?\b", claim_text, re.I)
     if test_claim_m and build and build.observed_test_count is not None:
         claimed_n = int(test_claim_m.group(1))
         b_ev = registry.make_build_evidence(repo_name, build.summary_quote)
         if b_ev:
             ev.append(b_ev)
-        if claimed_n == build.observed_test_count:
-            return "verified", registry.filter_valid(ev)
+            filtered = registry.filter_valid(ev)
+            if claimed_n == build.observed_test_count:
+                return "verified", filtered
+            if build.observed_test_count > 0 and claimed_n >= 3 * build.observed_test_count:
+                return "contradicted", filtered
 
     # 3. Check implementation corroboration strictly in source/test units (NOT README)
     matched_units: List[Tuple[int, CodeUnit]] = []
@@ -358,10 +425,16 @@ def analyze_project_code(
             symbols=symbols,
             summary_span=span,
         ))
-        if cat == "docs" and rel.lower().endswith("readme.md"):
+        if cat == "docs" and rel.lower().endswith(("readme.md", "todo.md")):
+            in_todo_section = rel.lower().endswith("todo.md")
             for line in blob.splitlines():
+                if _HEADING_RE.fullmatch(line.strip()):
+                    in_todo_section = bool(_TODO_HEADING_RE.match(line))
+                    continue
                 if m := _UNCHECKED_TODO_RE.match(line):
                     readme_todos.append(normalize_whitespace(m.group(1)))
+                elif in_todo_section and (bt := _bullet_text(line)) is not None:
+                    readme_todos.append(normalize_whitespace(bt))
         elif cat in ("source", "test", "config_build"):
             source_chunks.append(blob.lower())
             source_tokens.update(re.findall(r"[a-z0-9_]+", blob.lower()))
@@ -449,11 +522,11 @@ def analyze_project_code(
 
     if readme_todos:
         for u in code_units:
-            if u.path.lower().endswith("readme.md") and u.line_count > 0:
+            if u.path.lower().endswith(("readme.md", "todo.md")) and u.line_count > 0:
                 c_ev = registry.make_code_evidence(repo, u.path, 1, u.line_count)
                 if c_ev:
                     statements.append({
-                        "text": f"README.md lists {len(readme_todos)} unchecked TODO item(s), indicating unimplemented roadmap features.",
+                        "text": f"{u.path} lists {len(readme_todos)} unchecked/planned TODO item(s), indicating unimplemented roadmap features.",
                         "evidence": [c_ev],
                     })
                 break
@@ -478,4 +551,43 @@ def analyze_project_code(
         primary_code_evidence=registry.filter_valid(primary_ev),
         forensics=forensics,
         build=build,
+    )
+
+
+def analyze_unlinked_project(
+    resume_project: ResumeProject,
+    jd_reqs: List[JDRequirement],
+    registry: EvidenceRegistry,
+) -> ProjectAnalysis:
+    """Build conservative analysis for a resume project without a supplied repository."""
+    claim_entries: List[Dict[str, object]] = []
+    claim_text_all = " ".join(c for c, _q in resume_project.claims).lower()
+    for clean_claim, raw_quote in resume_project.claims:
+        r_ev = registry.make_resume_evidence(raw_quote)
+        claim_entries.append({
+            "claim": clean_claim,
+            "status": "unverifiable",
+            "evidence": [r_ev] if r_ev else [],
+        })
+
+    req_matches = sum(
+        1 for req in jd_reqs
+        if sum(1 for kw in set(req.keywords) if kw in claim_text_all) >= 2
+    )
+    rel_score = round(0.5 * (req_matches / max(len(jd_reqs), 1)), 3)
+    return ProjectAnalysis(
+        name=resume_project.name,
+        repo=None,
+        overview="Project listed in resume without a supplied repository; cannot verify code or build.",
+        relevance_text=f"Resume-only overlap with {req_matches}/{len(jd_reqs)} JD requirement(s); unverified.",
+        relevance_score=rel_score,
+        build_status="unknown",
+        claims=claim_entries,
+        statements=[],
+        code_units=[],
+        readme_unchecked_todos=[],
+        source_tokens=set(),
+        primary_code_evidence=[],
+        forensics=None,
+        build=None,
     )

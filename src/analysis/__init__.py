@@ -5,6 +5,7 @@ from .code_analyzer import (
     ProjectAnalysis,
     ResumeProject,
     analyze_project_code,
+    analyze_unlinked_project,
     extract_jd_requirements,
     match_resume_projects,
 )
@@ -14,6 +15,7 @@ __all__ = [
     "ProjectAnalysis",
     "ResumeProject",
     "analyze_project_code",
+    "analyze_unlinked_project",
     "extract_jd_requirements",
     "match_resume_projects",
 ]

@@ -79,6 +79,9 @@ class BuildForensics:
     summary_quote: Optional[str]
 
 
+_URL_HANDLE_RE = re.compile(r"(?:https?://)?[A-Za-z0-9.-]+\.[A-Za-z]{2,}/([A-Za-z0-9_.-]+)")
+
+
 def extract_candidate_identity(resume_text: str, repos: List[Dict[str, str]]) -> CandidateIdentity:
     """Extract candidate name tokens, email locals, and git handles from inputs."""
     lines = [ln.strip() for ln in resume_text.splitlines() if ln.strip()]
@@ -94,7 +97,7 @@ def extract_candidate_identity(resume_text: str, repos: List[Dict[str, str]]) ->
         parts = [p for p in parsed.path.split("/") if p]
         if len(parts) >= 2:
             handles.add(parts[0].lower())
-    for m in re.finditer(r"gitforge\.example/([A-Za-z0-9_.-]+)", resume_text):
+    for m in _URL_HANDLE_RE.finditer(resume_text):
         handles.add(m.group(1).lower())
     return CandidateIdentity(
         display_name=display_name,

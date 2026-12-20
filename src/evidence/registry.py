@@ -83,6 +83,46 @@ class EvidenceRegistry:
         for br in build_results:
             self._index_build(br)
 
+    def _preload_blobs(self, name: str, path: str, files: List[str]) -> None:
+        safe_files = [rel for rel in files if "\n" not in rel and "\r" not in rel]
+        if not safe_files:
+            return
+        cmd = ["git", "-c", "safe.directory=*", "--literal-pathspecs", "-C", path, "cat-file", "--batch"]
+        payload = ("\n".join(f"main:{rel}" for rel in safe_files) + "\n").encode("utf-8")
+        done = subprocess.run(
+            cmd,
+            env=_clean_git_env(),
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if done.returncode != 0:
+            return
+        buf = done.stdout
+        pos = 0
+        for rel in safe_files:
+            nl = buf.find(b"\n", pos)
+            if nl == -1:
+                break
+            header = buf[pos:nl].decode("utf-8", "replace")
+            pos = nl + 1
+            parts = header.split(" ")
+            if len(parts) < 3 or parts[1] != "blob":
+                continue
+            try:
+                size = int(parts[2])
+            except ValueError:
+                continue
+            blob = buf[pos : pos + size]
+            pos += size + 1  # trailing newline emitted by git cat-file --batch
+            lines = blob.split(b"\n")
+            if lines and lines[-1] == b"":
+                lines.pop()
+            key = (name, rel)
+            self._line_counts[key] = len(lines)
+            self._blob_texts[key] = blob.decode("utf-8", "replace")
+
     def _index_repo(self, name: str, path: str) -> None:
         raw_tree = git_run(path, "ls-tree", "-r", "-z", "main")
         files: List[str] = []
@@ -98,6 +138,7 @@ class EvidenceRegistry:
             except UnicodeDecodeError:
                 continue
         self._file_lists[name] = files
+        self._preload_blobs(name, path, files)
 
         rev_lines = git_text(path, "rev-list", "main").splitlines()
         self._commits[name] = {sha.strip() for sha in rev_lines if sha.strip()}
