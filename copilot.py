@@ -5,6 +5,7 @@ import sys
 import traceback
 
 from src.interview.engine import AIInterviewerCopilot
+from src.llm.client import LlamaCppClient
 
 
 METHODS = ("start", "suggest", "asked", "record", "notes", "report", "rank")
@@ -12,7 +13,7 @@ METHODS = ("start", "suggest", "asked", "record", "notes", "report", "rank")
 
 def main() -> None:
     """Serve the 7 harness methods over line-delimited JSON on stdin/stdout."""
-    copilot = AIInterviewerCopilot()
+    copilot = AIInterviewerCopilot(llm_client=LlamaCppClient.from_env())
     for raw in sys.stdin.buffer:
         if not raw.strip():
             continue

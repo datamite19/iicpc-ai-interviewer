@@ -1,0 +1,530 @@
+{
+  "environment": {
+    "python": "3.12.6",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "llm_mode": "deterministic_cpu_fallback"
+  },
+  "limits": {
+    "start_seconds": 600.0,
+    "other_seconds": 20.0
+  },
+  "all_checks_passed": true,
+  "ranking": {
+    "seconds": 0.0,
+    "problems": 0,
+    "order": [
+      "candidate_01",
+      "candidate_02",
+      "candidate_03",
+      "candidate_04",
+      "candidate_05",
+      "candidate_06"
+    ]
+  },
+  "runs": [
+    {
+      "candidate": "candidate_01",
+      "mode": "copilot",
+      "problems": 0,
+      "warnings": 0,
+      "reproducible": true,
+      "within_limits": true,
+      "verdict": "Inconclusive",
+      "heuristics_count": 6,
+      "timings": {
+        "asked": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "notes": {
+          "count": 4,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "record": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "report": {
+          "count": 1,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "start": {
+          "count": 1,
+          "mean_seconds": 0.609,
+          "max_seconds": 0.609
+        },
+        "suggest": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        }
+      }
+    },
+    {
+      "candidate": "candidate_01",
+      "mode": "ai_only",
+      "problems": 0,
+      "warnings": 0,
+      "reproducible": true,
+      "within_limits": true,
+      "verdict": "Inconclusive",
+      "heuristics_count": 6,
+      "timings": {
+        "asked": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "notes": {
+          "count": 4,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "record": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "report": {
+          "count": 1,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "start": {
+          "count": 1,
+          "mean_seconds": 0.578,
+          "max_seconds": 0.578
+        },
+        "suggest": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        }
+      }
+    },
+    {
+      "candidate": "candidate_02",
+      "mode": "copilot",
+      "problems": 0,
+      "warnings": 0,
+      "reproducible": true,
+      "within_limits": true,
+      "verdict": "Inconclusive",
+      "heuristics_count": 6,
+      "timings": {
+        "asked": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "notes": {
+          "count": 4,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "record": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "report": {
+          "count": 1,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "start": {
+          "count": 1,
+          "mean_seconds": 0.532,
+          "max_seconds": 0.532
+        },
+        "suggest": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        }
+      }
+    },
+    {
+      "candidate": "candidate_02",
+      "mode": "ai_only",
+      "problems": 0,
+      "warnings": 0,
+      "reproducible": true,
+      "within_limits": true,
+      "verdict": "Inconclusive",
+      "heuristics_count": 6,
+      "timings": {
+        "asked": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "notes": {
+          "count": 4,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "record": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "report": {
+          "count": 1,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "start": {
+          "count": 1,
+          "mean_seconds": 0.485,
+          "max_seconds": 0.485
+        },
+        "suggest": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        }
+      }
+    },
+    {
+      "candidate": "candidate_03",
+      "mode": "copilot",
+      "problems": 0,
+      "warnings": 0,
+      "reproducible": true,
+      "within_limits": true,
+      "verdict": "Inconclusive",
+      "heuristics_count": 6,
+      "timings": {
+        "asked": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "notes": {
+          "count": 4,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "record": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "report": {
+          "count": 1,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "start": {
+          "count": 1,
+          "mean_seconds": 0.5,
+          "max_seconds": 0.5
+        },
+        "suggest": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        }
+      }
+    },
+    {
+      "candidate": "candidate_03",
+      "mode": "ai_only",
+      "problems": 0,
+      "warnings": 0,
+      "reproducible": true,
+      "within_limits": true,
+      "verdict": "Inconclusive",
+      "heuristics_count": 6,
+      "timings": {
+        "asked": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "notes": {
+          "count": 4,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "record": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "report": {
+          "count": 1,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "start": {
+          "count": 1,
+          "mean_seconds": 0.516,
+          "max_seconds": 0.516
+        },
+        "suggest": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        }
+      }
+    },
+    {
+      "candidate": "candidate_04",
+      "mode": "copilot",
+      "problems": 0,
+      "warnings": 0,
+      "reproducible": true,
+      "within_limits": true,
+      "verdict": "Inconclusive",
+      "heuristics_count": 6,
+      "timings": {
+        "asked": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "notes": {
+          "count": 4,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "record": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "report": {
+          "count": 1,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "start": {
+          "count": 1,
+          "mean_seconds": 0.516,
+          "max_seconds": 0.516
+        },
+        "suggest": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        }
+      }
+    },
+    {
+      "candidate": "candidate_04",
+      "mode": "ai_only",
+      "problems": 0,
+      "warnings": 0,
+      "reproducible": true,
+      "within_limits": true,
+      "verdict": "Inconclusive",
+      "heuristics_count": 6,
+      "timings": {
+        "asked": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "notes": {
+          "count": 4,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "record": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "report": {
+          "count": 1,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "start": {
+          "count": 1,
+          "mean_seconds": 0.437,
+          "max_seconds": 0.437
+        },
+        "suggest": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        }
+      }
+    },
+    {
+      "candidate": "candidate_05",
+      "mode": "copilot",
+      "problems": 0,
+      "warnings": 0,
+      "reproducible": true,
+      "within_limits": true,
+      "verdict": "Inconclusive",
+      "heuristics_count": 6,
+      "timings": {
+        "asked": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "notes": {
+          "count": 4,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "record": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "report": {
+          "count": 1,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "start": {
+          "count": 1,
+          "mean_seconds": 0.453,
+          "max_seconds": 0.453
+        },
+        "suggest": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        }
+      }
+    },
+    {
+      "candidate": "candidate_05",
+      "mode": "ai_only",
+      "problems": 0,
+      "warnings": 0,
+      "reproducible": true,
+      "within_limits": true,
+      "verdict": "Inconclusive",
+      "heuristics_count": 6,
+      "timings": {
+        "asked": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "notes": {
+          "count": 4,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "record": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "report": {
+          "count": 1,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "start": {
+          "count": 1,
+          "mean_seconds": 0.469,
+          "max_seconds": 0.469
+        },
+        "suggest": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        }
+      }
+    },
+    {
+      "candidate": "candidate_06",
+      "mode": "copilot",
+      "problems": 0,
+      "warnings": 0,
+      "reproducible": true,
+      "within_limits": true,
+      "verdict": "Inconclusive",
+      "heuristics_count": 6,
+      "timings": {
+        "asked": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "notes": {
+          "count": 4,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "record": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "report": {
+          "count": 1,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "start": {
+          "count": 1,
+          "mean_seconds": 0.438,
+          "max_seconds": 0.438
+        },
+        "suggest": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        }
+      }
+    },
+    {
+      "candidate": "candidate_06",
+      "mode": "ai_only",
+      "problems": 0,
+      "warnings": 0,
+      "reproducible": true,
+      "within_limits": true,
+      "verdict": "Inconclusive",
+      "heuristics_count": 6,
+      "timings": {
+        "asked": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "notes": {
+          "count": 4,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "record": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "report": {
+          "count": 1,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        },
+        "start": {
+          "count": 1,
+          "mean_seconds": 0.437,
+          "max_seconds": 0.437
+        },
+        "suggest": {
+          "count": 3,
+          "mean_seconds": 0.0,
+          "max_seconds": 0.0
+        }
+      }
+    }
+  ]
+}
