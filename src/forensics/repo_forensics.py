@@ -10,13 +10,28 @@ from src.evidence.registry import EvidenceRegistry, git_text, normalize_whitespa
 
 _EMAIL_RE = re.compile(r"([A-Za-z0-9._%+-]+)@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _UNITTEST_RE = re.compile(r"Ran\s+(\d+)\s+tests?\b")
+_PYTEST_RE = re.compile(r"\b(\d+)\s+passed(?:,\s+(\d+)\s+failed)?\b")
 _JAVA_TEST_RE = re.compile(r"\b(\d+)\s+passed,\s+(\d+)\s+failed\b")
 _NODE_TEST_PASS_RE = re.compile(r"#\s*pass\s+(\d+)")
 _NODE_TEST_FAIL_RE = re.compile(r"#\s*fail\s+(\d+)")
 _ERROR_LINE_RE = re.compile(
-    r"(?:fatal error:|error:|traceback|exception|undefined reference|failed|cannot find|no such file)",
+    r"(?:fatal error:|error:|traceback|exception|undefined reference|cannot find|no such file|\bfailed\b)",
     re.I,
 )
+_BENIGN_ZERO_FAIL_RE = re.compile(
+    r"\b(?:0\s+failed|failed\s*[:=]\s*0|failures\s*[:=]\s*0|#\s*fail\s+0)\b",
+    re.I,
+)
+_RENAME_BRACE_RE = re.compile(r"\{[^{}]*=>\s*([^{}]*)\}")
+
+
+def _normalize_numstat_path(fpath: str) -> str:
+    """Normalize git --numstat rename notation to the resulting destination path."""
+    if "=>" not in fpath:
+        return fpath
+    if _RENAME_BRACE_RE.search(fpath):
+        return _RENAME_BRACE_RE.sub(lambda m: m.group(1).strip(), fpath).replace("//", "/")
+    return fpath.split("=>")[-1].strip()
 
 
 @dataclass(frozen=True)
@@ -163,7 +178,8 @@ def analyze_repo_git(
         elif line.strip() and current is not None and "\t" in line:
             cols = line.split("\t", 2)
             if len(cols) == 3:
-                added_s, del_s, fpath = cols
+                added_s, del_s, raw_fpath = cols
+                fpath = _normalize_numstat_path(raw_fpath)
                 added = int(added_s) if added_s.isdigit() else 0
                 deleted = int(del_s) if del_s.isdigit() else 0
                 key = f"{str(current['name']).strip().lower()}|{str(current['email']).strip().lower()}"
@@ -284,7 +300,11 @@ def analyze_build_log(
             if not line:
                 continue
             non_empty_lines.append(line)
-            if _ERROR_LINE_RE.search(line) and line[:140] not in error_quotes:
+            if (
+                _ERROR_LINE_RE.search(line)
+                and not _BENIGN_ZERO_FAIL_RE.search(line)
+                and line[:140] not in error_quotes
+            ):
                 error_quotes.append(line[:140])
 
     observed_tests: Optional[int] = None
@@ -301,6 +321,11 @@ def analyze_build_log(
     elif (mp := _NODE_TEST_PASS_RE.search(combined)) and (mf := _NODE_TEST_FAIL_RE.search(combined)):
         passed = int(mp.group(1))
         failed = int(mf.group(1))
+        observed_tests = passed + failed
+        observed_failures = failed
+    elif m := _PYTEST_RE.search(combined):
+        passed = int(m.group(1))
+        failed = int(m.group(2)) if m.group(2) else 0
         observed_tests = passed + failed
         observed_failures = failed
 

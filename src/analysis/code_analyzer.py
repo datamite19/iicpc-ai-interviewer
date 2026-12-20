@@ -282,7 +282,22 @@ def _classify_path(path: str) -> str:
         return "test"
     if low.endswith((".md", ".txt", ".rst")) or name in ("license", "copying"):
         return "docs"
-    if name in ("makefile", "dockerfile", "package.json", "pyproject.toml", "build.sh", "cmakelists.txt") or name.endswith((".json", ".yml", ".yaml", ".toml", ".sql")):
+    if (
+        name in (
+            "makefile",
+            "dockerfile",
+            "package.json",
+            "pyproject.toml",
+            "build.sh",
+            "cmakelists.txt",
+            "go.mod",
+            "cargo.toml",
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+        )
+        or name.endswith((".json", ".yml", ".yaml", ".toml", ".sql"))
+    ):
         return "config_build"
     if low.endswith((".py", ".js", ".ts", ".java", ".c", ".cpp", ".cc", ".h", ".hpp", ".go", ".rs")):
         return "source"
@@ -322,6 +337,32 @@ def _extract_symbols(rel_path: str, content: str) -> Tuple[List[str], List[str]]
     return imports, symbols
 
 
+_GENERIC_CLAIM_WORDS = frozenset({
+    "python", "java", "javascript", "typescript", "node", "nodejs", "cpp", "golang", "rust",
+    "code", "file", "files", "unit", "test", "tests", "testing", "app", "application",
+    "project", "tool", "system", "data", "build", "built", "run", "running", "layer",
+    "mode", "api", "json", "http", "web", "service", "services", "basic", "simple",
+    "fast", "full", "new", "custom", "local", "core", "main", "clean", "modular",
+    "support", "supports", "features", "feature", "implemented", "created", "designed",
+    "developed", "added", "wrote", "also", "without", "using", "across", "multiple",
+})
+
+_SPECIFIC_TECH_TOKENS = frozenset({
+    "raft", "paxos", "redis", "memcached", "graphql", "grpc", "kafka", "rabbitmq",
+    "kubernetes", "k8s", "docker", "postgres", "postgresql", "mysql", "mongodb",
+    "dynamodb", "cassandra", "elasticsearch", "spark", "flink", "airflow", "celery",
+    "prometheus", "grafana", "terraform", "ansible", "oauth", "oauth2", "jwt",
+    "websocket", "websockets", "webrtc", "pytorch", "tensorflow", "keras", "cuda",
+    "scikit", "xgboost", "react", "nextjs", "angular", "vue", "django", "flask", "fastapi",
+})
+
+
+def _keyword_in_text(kw: str, token_set: set, blob_lower: str) -> bool:
+    if re.fullmatch(r"[a-z0-9_]+", kw):
+        return kw in token_set
+    return kw in blob_lower
+
+
 def _verify_claim_deterministically(
     claim_text: str,
     source_tokens: set,
@@ -341,11 +382,12 @@ def _verify_claim_deterministically(
         ev.append(r_ev)
 
     claim_kws = _keywords(claim_text)
+    claim_kw_set = set(claim_kws)
     # 1. Check explicit unchecked TODO contradiction (e.g., technology claimed as built but listed as [ ] TODO and absent in source)
     for todo in readme_todos:
         todo_kws = set(_keywords(todo))
-        overlap = set(claim_kws) & todo_kws
-        distinctive = [w for w in overlap if w not in source_tokens and w not in source_blob_lower]
+        overlap = claim_kw_set & todo_kws
+        distinctive = [w for w in overlap if not _keyword_in_text(w, source_tokens, source_blob_lower)]
         if distinctive and len(overlap) >= 2:
             # Cite the README TODO lines as code evidence + resume quote
             for unit in code_units:
@@ -374,13 +416,24 @@ def _verify_claim_deterministically(
             if build.observed_test_count > 0 and claimed_n >= 3 * build.observed_test_count:
                 return "contradicted", filtered
 
-    # 3. Check implementation corroboration strictly in source/test units (NOT README)
+    # 3. Guard against false verification when a specific named technology is absent from source/config
+    named_tech = {w for w in claim_kw_set if w in _SPECIFIC_TECH_TOKENS}
+    missing_tech = [t for t in named_tech if not _keyword_in_text(t, source_tokens, source_blob_lower)]
+    if missing_tech:
+        return "unverifiable", registry.filter_valid(ev)
+
+    # 4. Check implementation corroboration strictly in source/test/config units (NOT README)
+    substantive_kws = [w for w in dict.fromkeys(claim_kws) if w not in _GENERIC_CLAIM_WORDS]
+    if not substantive_kws:
+        return "unverifiable", registry.filter_valid(ev)
+
     matched_units: List[Tuple[int, CodeUnit]] = []
     for unit in code_units:
         if unit.category not in ("source", "test", "config_build"):
             continue
         blob_low = registry.read_blob(repo_name, unit.path).lower()
-        hits = sum(1 for kw in set(claim_kws) if kw in blob_low)
+        unit_tokens = set(re.findall(r"[a-z0-9_]+", blob_low))
+        hits = sum(1 for kw in substantive_kws if _keyword_in_text(kw, unit_tokens, blob_low))
         if hits >= 2:
             matched_units.append((hits, unit))
 

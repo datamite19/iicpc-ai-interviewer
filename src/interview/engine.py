@@ -124,6 +124,11 @@ class AIInterviewerCopilot:
                 if u.category == "docs" and u.path.lower().endswith(("readme.md", "todo.md")):
                     if inspect_untrusted_text(self.registry.read_blob(repo_name, u.path)).flagged:
                         injection_sources.append(f"{repo_name}:{u.path}")
+                elif u.category in ("source", "test", "config_build"):
+                    if inspect_untrusted_text(self.registry.read_blob(repo_name, u.path)).flagged:
+                        injection_sources.append(f"{repo_name}:{u.path}")
+            if any(inspect_untrusted_text(txt).flagged for txt in self.registry.build_texts_raw(repo_name)):
+                injection_sources.append(f"{repo_name}:build_log")
             analyses.append(pa)
 
         # Sort projects by JD relevance descending (ties preserve deterministic project name order)
@@ -397,17 +402,25 @@ class AIInterviewerCopilot:
                 "evidence": p.primary_code_evidence,
             })
 
-        # Add job_fit probes across up to 3 JD requirements
+        # Add job_fit probes across up to 3 JD requirements, picking the best-matching project per requirement
         if self.jd_reqs and self.projects:
-            top_proj = self.projects[0]
             for req in self.jd_reqs[:3]:
+                req_kws = set(req.keywords)
+                best_proj = max(
+                    self.projects,
+                    key=lambda proj: (
+                        sum(1 for kw in req_kws if kw in proj.source_tokens),
+                        1 if proj.repo is not None else 0,
+                        proj.relevance_score,
+                    ),
+                )
                 jd_ev = self.registry.make_jd_evidence(req.quote)
-                ev = self.registry.filter_valid(([jd_ev] if jd_ev else []) + top_proj.primary_code_evidence)
+                ev = self.registry.filter_valid(([jd_ev] if jd_ev else []) + best_proj.primary_code_evidence)
                 queue.append({
                     "area": "job_fit",
-                    "project": top_proj.name,
-                    "question": f"How does your work in {top_proj.name} demonstrate experience with '{req.text[:80]}'?",
-                    "reason": "Directly maps the highest-relevance project to a job description requirement.",
+                    "project": best_proj.name,
+                    "question": f"How does your work in {best_proj.name} demonstrate experience with '{req.text[:80]}'?",
+                    "reason": "Maps the strongest matching project directly to a job description requirement.",
                     "evidence": ev,
                 })
 

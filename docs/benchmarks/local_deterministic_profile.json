@@ -54,8 +54,8 @@
         },
         "start": {
           "count": 1,
-          "mean_seconds": 0.609,
-          "max_seconds": 0.609
+          "mean_seconds": 0.922,
+          "max_seconds": 0.922
         },
         "suggest": {
           "count": 3,
@@ -96,8 +96,8 @@
         },
         "start": {
           "count": 1,
-          "mean_seconds": 0.578,
-          "max_seconds": 0.578
+          "mean_seconds": 0.828,
+          "max_seconds": 0.828
         },
         "suggest": {
           "count": 3,
@@ -138,8 +138,8 @@
         },
         "start": {
           "count": 1,
-          "mean_seconds": 0.532,
-          "max_seconds": 0.532
+          "mean_seconds": 0.797,
+          "max_seconds": 0.797
         },
         "suggest": {
           "count": 3,
@@ -180,8 +180,8 @@
         },
         "start": {
           "count": 1,
-          "mean_seconds": 0.485,
-          "max_seconds": 0.485
+          "mean_seconds": 0.781,
+          "max_seconds": 0.781
         },
         "suggest": {
           "count": 3,
@@ -222,8 +222,8 @@
         },
         "start": {
           "count": 1,
-          "mean_seconds": 0.5,
-          "max_seconds": 0.5
+          "mean_seconds": 0.812,
+          "max_seconds": 0.812
         },
         "suggest": {
           "count": 3,
@@ -254,8 +254,8 @@
         },
         "record": {
           "count": 3,
-          "mean_seconds": 0.0,
-          "max_seconds": 0.0
+          "mean_seconds": 0.005,
+          "max_seconds": 0.015
         },
         "report": {
           "count": 1,
@@ -264,8 +264,8 @@
         },
         "start": {
           "count": 1,
-          "mean_seconds": 0.516,
-          "max_seconds": 0.516
+          "mean_seconds": 0.813,
+          "max_seconds": 0.813
         },
         "suggest": {
           "count": 3,
@@ -306,8 +306,8 @@
         },
         "start": {
           "count": 1,
-          "mean_seconds": 0.516,
-          "max_seconds": 0.516
+          "mean_seconds": 0.687,
+          "max_seconds": 0.687
         },
         "suggest": {
           "count": 3,
@@ -348,8 +348,8 @@
         },
         "start": {
           "count": 1,
-          "mean_seconds": 0.437,
-          "max_seconds": 0.437
+          "mean_seconds": 0.531,
+          "max_seconds": 0.531
         },
         "suggest": {
           "count": 3,
@@ -390,8 +390,8 @@
         },
         "start": {
           "count": 1,
-          "mean_seconds": 0.453,
-          "max_seconds": 0.453
+          "mean_seconds": 0.656,
+          "max_seconds": 0.656
         },
         "suggest": {
           "count": 3,
@@ -432,8 +432,8 @@
         },
         "start": {
           "count": 1,
-          "mean_seconds": 0.469,
-          "max_seconds": 0.469
+          "mean_seconds": 0.562,
+          "max_seconds": 0.562
         },
         "suggest": {
           "count": 3,
@@ -474,8 +474,8 @@
         },
         "start": {
           "count": 1,
-          "mean_seconds": 0.438,
-          "max_seconds": 0.438
+          "mean_seconds": 0.594,
+          "max_seconds": 0.594
         },
         "suggest": {
           "count": 3,
@@ -516,8 +516,8 @@
         },
         "start": {
           "count": 1,
-          "mean_seconds": 0.437,
-          "max_seconds": 0.437
+          "mean_seconds": 0.89,
+          "max_seconds": 0.89
         },
         "suggest": {
           "count": 3,
