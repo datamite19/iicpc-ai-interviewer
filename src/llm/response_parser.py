@@ -73,6 +73,11 @@ def parse_llm_json(
             f"Invalid JSON response: {exc}"
         ) from exc
 
+    return validate_response(payload, schema)
+
+
+def validate_response(payload, schema):
+    """Check decoded client responses too, including duplicate logical IDs."""
     if not isinstance(payload, dict):
         raise LLMResponseError(
             "Expected a JSON object as the top-level response."
@@ -92,4 +97,12 @@ def parse_llm_json(
             "Response failed schema validation: " + "; ".join(errors)
         )
 
+    for field, key in (("claims", "id"), ("projects", "name"), ("job_fit", "id")):
+        entries = payload.get(field)
+        if isinstance(entries, list):
+            keys = [item[key] for item in entries if isinstance(item, dict) and key in item]
+            if any(not isinstance(k, str) or not k.strip() for k in keys):
+                raise LLMResponseError(f"Invalid {field} identifier")
+            if len(set(keys)) != len(keys):
+                raise LLMResponseError(f"Duplicate {field} identifier")
     return payload

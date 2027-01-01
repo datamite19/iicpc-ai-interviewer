@@ -82,12 +82,24 @@ class ForensicsAndEvidenceTests(unittest.TestCase):
                     pa = analyze_project_code(rp, forensics, build_info, jd_reqs, registry)
                     for stmt in pa.statements:
                         self.assertGreater(len(stmt["evidence"]), 0)
+                        self.assertTrue(any(
+                            ev.get("type") in {"code", "commit", "build"}
+                            and ev.get("repo") == pa.repo
+                            for ev in stmt["evidence"]
+                        ), f"project statement lacks repository evidence: {stmt['text']}")
                         for ev in stmt["evidence"]:
                             self.assertTrue(registry.verify(ev))
                             if ev["type"] == "code":
                                 cnt, err = ref.line_count(ev["repo"], ev["path"])
                                 self.assertIsNone(err)
                                 self.assertLessEqual(ev["end_line"], cnt)
+                    for claim in pa.claims:
+                        if claim["status"] in {"verified", "contradicted"}:
+                            self.assertTrue(any(
+                                ev.get("type") in {"code", "commit", "build"}
+                                and ev.get("repo") == pa.repo
+                                for ev in claim["evidence"]
+                            ), f"decisive claim lacks repository evidence: {claim['claim']}")
 
     def test_forensic_signals_on_sample_archetypes(self) -> None:
         # candidate_02: campus-eats multi-author detection
@@ -113,7 +125,9 @@ class ForensicsAndEvidenceTests(unittest.TestCase):
         j_pa = analyze_project_code(j_rp, j_for, j_bld, extract_jd_requirements(jd4), reg4)
         self.assertGreaterEqual(len(j_pa.readme_unchecked_todos), 4)
         statuses = [c["status"] for c in j_pa.claims]
-        self.assertIn("contradicted", statuses)
+        # Planned items plus absent source are insufficient to conclude that a
+        # resume claim is false; the claims stay open for interview probing.
+        self.assertNotIn("contradicted", statuses)
 
         # candidate_05: sprint-board low commit count / single-day span
         _rd5, p5, _ref5 = _make_run_env("candidate_05", self.tmpdir)

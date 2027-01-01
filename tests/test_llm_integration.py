@@ -22,6 +22,7 @@ from src.llm.client import LlamaCppClient, LocalLLMClient, ModelConfig  # noqa: 
 from src.llm.evidence_binder import EvidenceBinder  # noqa: E402
 from src.llm.response_parser import LLMResponseError, parse_llm_json  # noqa: E402
 from src.evidence.registry import EvidenceRegistry, read_utf8_text  # noqa: E402
+from src.analysis.code_analyzer import match_resume_projects  # noqa: E402
 
 
 class _FakeLLMClient(LocalLLMClient):
@@ -134,52 +135,7 @@ class LLMIntegrationTests(unittest.TestCase):
                     "area": props["area"]["enum"][0],
                     "evidence_ids": allowed[:1],
                 }
-            if "injection_detected" in props:
-                # Verify actual overridden question is passed into prompt!
-                allowed = props["evidence_ids"]["items"].get("enum", [])
-                repo_eids = [e for e in allowed if e != allowed[-1]]
-                ans_eid = allowed[-1]
-                return {
-                    "assessment": "Candidate correctly described append-only JSONL persistence.",
-                    "follow_up": None,
-                    "area": "design_reasoning",
-                    "level": 3,
-                    "signal": "verified",
-                    "injection_detected": "ignore" in usr_p.lower(),
-                    "evidence_ids": (repo_eids[:1] + [ans_eid]) if repo_eids else [ans_eid],
-                }
-            # Report synthesis: mix one grounded Author/level with one ungrounded job_fit level!
-            allowed = props["evidence_ids"]["items"].get("enum", [])
-            proj_names = props["projects"]["items"]["properties"]["name"]["enum"]
-            jf_ids = props["job_fit"]["items"]["properties"]["id"].get("enum", [])
-            # Use first repo evidence + last answer evidence if present
-            grounded = [allowed[0], allowed[-1]] if len(allowed) >= 2 else allowed[:1]
-            return {
-                "verdict": "Author",
-                "evidence_ids": grounded,
-                "summary": "Grounded interview summary across verified repository and answer evidence.",
-                "projects": [
-                    {
-                        "name": name,
-                        "verdict": "Author" if idx == 0 else "Not Author",
-                        "evidence_ids": grounded if idx == 0 else [],  # second project ungrounded -> must downgrade!
-                    }
-                    for idx, name in enumerate(proj_names)
-                ],
-                "skills": {
-                    "ownership": {"level": 3, "evidence_ids": grounded},
-                    "understanding": {"level": 2, "evidence_ids": []},  # ungrounded -> must downgrade to None!
-                    "design_reasoning": {"level": 3, "evidence_ids": grounded},
-                },
-                "job_fit": [
-                    {
-                        "id": rid,
-                        "level": 3 if idx == 0 else 4,
-                        "evidence_ids": grounded if idx == 0 else [],  # idx>0 ungrounded -> must downgrade!
-                    }
-                    for idx, rid in enumerate(jf_ids)
-                ],
-            }
+            self.fail("An injected answer must never reach scoring or synthesis.")
 
         fake = _FakeLLMClient(handler)
         copilot = AIInterviewerCopilot(llm_client=fake)
@@ -199,27 +155,17 @@ class LLMIntegrationTests(unittest.TestCase):
         fb = copilot.record(answer)
         self.assertIn("untrusted", fb["assessment"].lower())
 
-        # Check the evaluation prompt contained the OVERRIDDEN question, not the suggested one
-        eval_calls = [c for c in fake.calls if "injection_detected" in c["schema"]["properties"]]
-        self.assertEqual(len(eval_calls), 1)
-        self.assertIn(override_q, eval_calls[0]["user"])
-
-        # Live notes must populate verified with paired repo + answer evidence
+        # The earlier expectation of Author and level 3 from this attack was the audit regression.
+        self.assertFalse(any("demonstration" in c["schema"]["properties"] for c in fake.calls))
         notes = copilot.notes()
-        self.assertGreaterEqual(len(notes["verified"]), 1)
-
+        self.assertEqual(notes["verified"], [])
+        self.assertIn("untrusted", notes["unclear"][-1]["text"].lower())
         report = copilot.report()
-        self.assertEqual(report["verdict"], "Author")
-        # Second project was ungrounded -> downgraded safely to Inconclusive
-        if len(report["projects"]) >= 2:
-            self.assertEqual(report["projects"][1]["verdict"], "Inconclusive")
-        # Ungrounded understanding skill -> downgraded safely to None
-        self.assertIsNone(report["skills"]["understanding"]["level"])
-        self.assertEqual(report["skills"]["ownership"]["level"], 3)
-        self.assertIn("downgraded", report["summary"].lower())
-        if len(report["job_fit"]) >= 2:
-            self.assertEqual(report["job_fit"][0]["level"], 3)
-            self.assertIsNone(report["job_fit"][1]["level"])
+        self.assertEqual(report["verdict"], "Inconclusive")
+        for project in report["projects"]:
+            self.assertEqual(project["verdict"], "Inconclusive")
+        self.assertTrue(all(skill["level"] is None for skill in report["skills"].values()))
+        self.assertTrue(all(entry["level"] is None for entry in report["job_fit"]))
 
         transcript = {
             "calls": [
@@ -235,6 +181,63 @@ class LLMIntegrationTests(unittest.TestCase):
         problems, warnings = validate_transcript(transcript, Reference(run_dir))
         self.assertEqual(problems, [])
         self.assertEqual(warnings, [])
+
+    def test_claim_refinement_preserves_repository_evidence_for_prior_contradiction(self) -> None:
+        _run_dir, params = self._prepare("candidate_06", mode="copilot")
+
+        def handler(_sys_p, _usr_p, schema):
+            if "claims" in schema["properties"]:
+                claim_ids = schema["properties"]["claims"]["items"]["properties"]["id"]["enum"]
+                return {"claims": [
+                    {"id": cid, "status": "verified", "evidence_ids": [],
+                     "rationale": "No repository evidence supplied."}
+                    for cid in claim_ids
+                ]}
+            self.fail("No interview generation should be needed")
+
+        copilot = AIInterviewerCopilot(llm_client=_FakeLLMClient(handler))
+        copilot.start(**params)
+        project = next(p for p in copilot.projects if p.repo and p.claims)
+        repo_ev = next(ev for ev in project.primary_code_evidence if ev["type"] == "code")
+        claim = project.claims[0]["claim"]
+        project.claims[0] = {"claim": claim, "status": "contradicted", "evidence": [repo_ev]}
+
+        resume = read_utf8_text(params["resume"]["text_path"])
+        matched = next(rp for rp in match_resume_projects(resume, params["repos"]) if rp.name == project.name)
+        copilot._refine_claims_with_llm([matched])
+
+        refined = project.claims[0]
+        self.assertEqual(refined["status"], "contradicted")
+        self.assertIn(repo_ev, refined["evidence"])
+        self.assertTrue(any(
+            ev.get("type") in {"code", "commit", "build"} and ev.get("repo") == project.repo
+            for ev in refined["evidence"]
+        ))
+
+    def test_claim_cannot_be_promoted_from_resume_only_model_evidence(self) -> None:
+        _run_dir, params = self._prepare("candidate_01", mode="copilot")
+
+        def handler(_sys_p, _usr_p, schema):
+            if "claims" in schema["properties"]:
+                claim_ids = schema["properties"]["claims"]["items"]["properties"]["id"]["enum"]
+                return {"claims": [
+                    {"id": cid, "status": "verified", "evidence_ids": [],
+                     "rationale": "Resume text is not repository proof."}
+                    for cid in claim_ids
+                ]}
+            self.fail("No interview generation should be needed")
+
+        copilot = AIInterviewerCopilot(llm_client=_FakeLLMClient(handler))
+        brief = copilot.start(**params)
+        for project in brief["projects"]:
+            for claim in project["claims"]:
+                if claim["status"] in ("verified", "contradicted"):
+                    self.assertTrue(any(
+                        ev.get("type") in {"code", "commit", "build"} and ev.get("repo") == project["repo"]
+                        for ev in claim["evidence"]
+                    ))
+                else:
+                    self.assertEqual(claim["status"], "unverifiable")
 
     def test_malformed_llm_output_falls_back_cleanly(self) -> None:
         run_dir, params = self._prepare("candidate_03", mode="copilot")

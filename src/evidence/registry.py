@@ -9,6 +9,10 @@ from typing import Dict, List, Optional, Tuple
 _SPACE_RUN = re.compile(r"[ \t\r\n]+")
 _COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _REGULAR_FILE_MODES = (b"100644", b"100755")
+MAX_REPO_FILES = 4000
+MAX_BLOB_BYTES = 1_048_576
+MAX_REPO_BLOB_BYTES = 24 * 1024 * 1024
+MAX_BUILD_LOG_BYTES = 1_048_576
 
 
 def normalize_whitespace(text: str) -> str:
@@ -19,7 +23,7 @@ def normalize_whitespace(text: str) -> str:
 def read_utf8_text(path: str) -> str:
     """Read file bytes as UTF-8 with replacement, matching the harness."""
     with open(path, "rb") as handle:
-        return handle.read().decode("utf-8", "replace")
+        return handle.read(MAX_BUILD_LOG_BYTES).decode("utf-8", "replace")
 
 
 def _clean_git_env() -> Dict[str, str]:
@@ -41,10 +45,13 @@ def git_run(repo_path: str, *args: str) -> bytes:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
+        timeout=20,
     )
     if done.returncode != 0:
         err = done.stderr.decode("utf-8", "replace").strip()
         raise RuntimeError(f"git {args[0] if args else ''} failed: {err}")
+    if len(done.stdout) > MAX_REPO_BLOB_BYTES:
+        raise RuntimeError("git output exceeds the 24 MiB analysis limit")
     return done.stdout
 
 
@@ -75,6 +82,7 @@ class EvidenceRegistry:
         self._commits: Dict[str, set] = {}
         self._build_raw: Dict[str, List[str]] = {}
         self._build_norm: Dict[str, List[str]] = {}
+        self.incomplete_reasons: List[str] = []
         self._answers_raw: Dict[int, str] = {}
         self._answers_norm: Dict[int, str] = {}
 
@@ -84,7 +92,34 @@ class EvidenceRegistry:
             self._index_build(br)
 
     def _preload_blobs(self, name: str, path: str, files: List[str]) -> None:
-        safe_files = [rel for rel in files if "\n" not in rel and "\r" not in rel]
+        safe_files = [rel for rel in files if "\n" not in rel and "\r" not in rel
+                      and not rel.startswith("/") and ".." not in rel.split("/")]
+        if not safe_files:
+            return
+        if len(safe_files) > MAX_REPO_FILES:
+            self.incomplete_reasons.append(f"{name}: file count exceeded {MAX_REPO_FILES}; remaining files skipped")
+            safe_files = safe_files[:MAX_REPO_FILES]
+        size_cmd = ["git", "-c", "safe.directory=*", "--literal-pathspecs", "-C", path, "cat-file", "--batch-check"]
+        size_done = subprocess.run(size_cmd, env=_clean_git_env(), input=("\n".join(
+            f"main:{rel}" for rel in safe_files) + "\n").encode("utf-8"), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, check=False, timeout=20)
+        if size_done.returncode != 0:
+            self.incomplete_reasons.append(f"{name}: blob size index unavailable")
+            return
+        eligible = []
+        total = 0
+        for rel, line in zip(safe_files, size_done.stdout.decode("utf-8", "replace").splitlines()):
+            parts = line.split()
+            try:
+                size = int(parts[-1]) if len(parts) >= 3 and parts[-2] == "blob" else -1
+            except ValueError:
+                size = -1
+            if size < 0 or size > MAX_BLOB_BYTES or total + size > MAX_REPO_BLOB_BYTES:
+                self.incomplete_reasons.append(f"{name}:{rel}: skipped blob over analysis size budget")
+                continue
+            total += size
+            eligible.append(rel)
+        safe_files = eligible
         if not safe_files:
             return
         cmd = ["git", "-c", "safe.directory=*", "--literal-pathspecs", "-C", path, "cat-file", "--batch"]
@@ -96,6 +131,7 @@ class EvidenceRegistry:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
+            timeout=20,
         )
         if done.returncode != 0:
             return
@@ -137,10 +173,14 @@ class EvidenceRegistry:
                 files.append(rel.decode("utf-8"))
             except UnicodeDecodeError:
                 continue
-        self._file_lists[name] = files
-        self._preload_blobs(name, path, files)
+        if len(files) > MAX_REPO_FILES:
+            self.incomplete_reasons.append(f"{name}: file count exceeded {MAX_REPO_FILES}; analysis truncated")
+        self._file_lists[name] = files[:MAX_REPO_FILES]
+        self._preload_blobs(name, path, self._file_lists[name])
 
-        rev_lines = git_text(path, "rev-list", "main").splitlines()
+        rev_lines = git_text(path, "rev-list", "--max-count=10000", "main").splitlines()
+        if len(rev_lines) >= 10000:
+            self.incomplete_reasons.append(f"{name}: history limited to latest 10000 commits")
         self._commits[name] = {sha.strip() for sha in rev_lines if sha.strip()}
 
     def _index_build(self, build_result: Dict[str, object]) -> None:
@@ -150,6 +190,11 @@ class EvidenceRegistry:
         for key in ("build_log_path", "run_output_path"):
             p = build_result.get(key)
             if isinstance(p, str) and os.path.isfile(p):
+                try:
+                    if os.path.getsize(p) > MAX_BUILD_LOG_BYTES:
+                        self.incomplete_reasons.append(f"{repo}: build/run log truncated to 1 MiB")
+                except OSError:
+                    self.incomplete_reasons.append(f"{repo}: build/run log size could not be checked")
                 txt = read_utf8_text(p)
                 raw_texts.append(txt)
                 norm_texts.append(normalize_whitespace(txt))
@@ -162,7 +207,12 @@ class EvidenceRegistry:
     def read_blob(self, repo: str, rel_path: str) -> str:
         key = (repo, rel_path)
         if key not in self._blob_texts:
+            if rel_path not in self._file_lists.get(repo, []) or rel_path.startswith("/") or ".." in rel_path.split("/"):
+                return ""
             blob = git_run(self.repo_paths[repo], "cat-file", "blob", "main:" + rel_path)
+            if len(blob) > MAX_BLOB_BYTES:
+                self.incomplete_reasons.append(f"{repo}:{rel_path}: skipped blob over 1 MiB")
+                return ""
             lines = blob.split(b"\n")
             if lines and lines[-1] == b"":
                 lines.pop()

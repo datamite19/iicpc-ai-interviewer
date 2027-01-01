@@ -1,6 +1,8 @@
 """Adaptive AI Interviewer Copilot implementing the 7 harness methods."""
 
 import sys
+import re
+from time import monotonic
 from typing import Dict, List, Optional, Sequence, Tuple
 
 try:
@@ -11,6 +13,7 @@ except ImportError:  # Windows does not ship POSIX resource module
 from src.analysis.code_analyzer import (
     JDRequirement,
     ProjectAnalysis,
+    claim_category,
     analyze_project_code,
     analyze_unlinked_project,
     extract_jd_requirements,
@@ -22,13 +25,14 @@ from src.forensics.repo_forensics import (
     analyze_repo_git,
     extract_candidate_identity,
 )
-from src.llm.client import LocalLLMClient
+from src.llm.client import InterviewRuntime, LlamaCppClient, LocalLLMClient
+from src.interview.assessment import Assessment, TurnScope, abstains, validate_observation
+from src.llm.evidence_binder import executable_line, names_file, terms
 from src.llm.evidence_binder import EvidenceBinder
 from src.llm.prompts import (
     build_answer_eval_prompt,
     build_claim_verification_prompt,
     build_question_prompt,
-    build_report_synthesis_prompt,
 )
 from src.ranking.ranker import rank_candidates_deterministic
 from src.reporting.builder import build_final_report
@@ -53,7 +57,10 @@ class AIInterviewerCopilot:
     """Harness-compatible AI Interviewer with deterministic guardrails and optional LLM."""
 
     def __init__(self, llm_client: Optional[LocalLLMClient] = None) -> None:
-        self.llm_client: Optional[LocalLLMClient] = llm_client
+        self.llm_client = llm_client if llm_client is not None else LlamaCppClient.from_env()
+        self.runtime = InterviewRuntime(self.llm_client)
+        self.observations: List[Assessment] = []
+        self._current_req = None
         self.mode: str = "copilot"
         self.registry: Optional[EvidenceRegistry] = None
         self.binder: Optional[EvidenceBinder] = None
@@ -79,7 +86,7 @@ class AIInterviewerCopilot:
         }
 
     def _llm_active(self) -> bool:
-        return self.llm_client is not None and self.llm_client.is_available()
+        return self.runtime.available
 
     def start(
         self,
@@ -89,6 +96,10 @@ class AIInterviewerCopilot:
         build_results: List[Dict[str, object]],
         mode: str,
     ) -> Dict[str, object]:
+        self.runtime.begin(600)
+        self.runtime.failures.clear()
+        self.observations = []
+        self._current_req = None
         self.mode = mode
         resume_text = read_utf8_text(resume["text_path"])
         jd_text = read_utf8_text(job_description["path"])
@@ -121,6 +132,8 @@ class AIInterviewerCopilot:
             if any(inspect_untrusted_text(cm["subject"]).flagged for cm in forensics.commit_messages):
                 injection_sources.append(f"{repo_name}:commits")
             for u in pa.code_units:
+                if inspect_untrusted_text(u.path).flagged:
+                    injection_sources.append(f"{repo_name}:{u.path}")
                 if u.category == "docs" and u.path.lower().endswith(("readme.md", "todo.md")):
                     if inspect_untrusted_text(self.registry.read_blob(repo_name, u.path)).flagged:
                         injection_sources.append(f"{repo_name}:{u.path}")
@@ -142,11 +155,12 @@ class AIInterviewerCopilot:
         self.current_suggestion = None
         self._current_was_override = False
         self._current_area = "understanding"
-        self._current_project = self.projects[0].name if self.projects else ""
+        self._current_project = ""
         self._pending_follow_up = None
 
+        self.runtime.prepare()
         self._index_evidence_for_llm()
-        if self._llm_active():
+        if self._llm_active() and not self.injection_sources:
             self._refine_claims_with_llm(matched_projects)
 
         self._build_initial_notes_and_plan()
@@ -178,7 +192,7 @@ class AIInterviewerCopilot:
         )
         summary = (
             f"Prepared {len(self.projects)} project(s) ordered by JD relevance against {len(self.jd_reqs)} JD requirement(s)."
-            f"{inj_note} Grounded in verified git, code, and build evidence."
+            f"{inj_note} {self.runtime.diagnostic()}"
         )
 
         return {"summary": summary, "projects": brief_projects, "plan": plan}
@@ -188,9 +202,9 @@ class AIInterviewerCopilot:
         self._project_eids = {}
         self._jd_eids = []
 
-        for req in self.jd_reqs[:8]:
+        for req in self.jd_reqs:
             jd_ev = self.registry.make_jd_evidence(req.quote)
-            eid = self.binder.add(jd_ev, req.text, untrusted=False)
+            eid = self.binder.add(jd_ev, req.text, untrusted=True)
             if eid:
                 self._jd_eids.append(eid)
 
@@ -252,7 +266,7 @@ class AIInterviewerCopilot:
                 if p.repo == repo and p.forensics:
                     for cm in p.forensics.commit_messages:
                         if cm["sha"].startswith(sha):
-                            return f"commit by {cm['author']}: {cm['subject']}"
+                            return f"commit {sha[:10]} in {repo}: {cm['subject']}"
             return f"commit {sha[:10]} in {repo}"
         if kind in ("build", "resume", "job_description", "answer"):
             return str(ev.get("quote", f"{kind} evidence"))
@@ -262,38 +276,157 @@ class AIInterviewerCopilot:
         assert self.llm_client is not None and self.binder is not None and self.registry is not None
         claims_by_name = {rp.name: rp.claims for rp in matched_projects}
         for p in self.projects:
+            if monotonic() >= self.runtime.deadline or not self.runtime.available:
+                break
             if p.repo is None or not p.claims:
                 continue
             raw_claims = claims_by_name.get(p.name, [])
-            allowed = self._project_eids.get(p.name, [])
-            if not raw_claims or not allowed:
+            allowed = self._project_eids.get(p.name, [])[:12]
+            if (not raw_claims or not allowed
+                    or inspect_untrusted_text(p.name + " " + " ".join(t for t, _ in raw_claims)).flagged):
                 continue
             try:
                 sys_p, usr_p, schema = build_claim_verification_prompt(
                     p.name, raw_claims, self.binder, allowed
                 )
-                out = self.llm_client.generate_json(sys_p, usr_p, schema)
+                out = self.runtime.generate(sys_p, usr_p, schema)
             except Exception as exc:
-                _log_stderr(f"claim verification fallback for {p.name}: {exc}")
+                self.runtime.failed("claims", exc)
                 continue
 
+            if any(not set(c["evidence_ids"]).issubset(allowed) for c in out["claims"]):
+                self.runtime.failed("claims", ValueError("outside project"))
+                continue
             by_id = {str(item["id"]): item for item in out.get("claims", []) if isinstance(item, dict)}
             refined: List[Dict[str, object]] = []
             for idx, (clean_claim, resume_quote) in enumerate(raw_claims, 1):
                 cid = f"C{idx}"
                 entry = by_id.get(cid)
+                original = p.claims[idx - 1]
                 if entry is None:
-                    refined.append(p.claims[idx - 1])
+                    refined.append(original)
                     continue
                 r_ev = self.registry.make_resume_evidence(resume_quote)
-                bound_ev = self.binder.resolve(entry.get("evidence_ids", []))
-                combined = self.registry.filter_valid(([r_ev] if r_ev else []) + bound_ev)
-                status = str(entry.get("status", "unverifiable"))
-                has_repo_ev = any(e.get("type") in _REPO_EV_TYPES for e in combined)
-                if status in ("verified", "contradicted") and not has_repo_ev:
+                bound_ev = self.binder.resolve_scoped(entry.get("evidence_ids", []), allowed)
+                status = original["status"]
+                # Preserve deterministic repository proof when retaining a
+                # prior decisive status. Model-returned resume citations alone
+                # must never replace it.
+                prior_decisive_evidence = (
+                    original.get("evidence", [])
+                    if status in ("verified", "contradicted") else []
+                )
+                combined = self.registry.filter_valid(
+                    prior_decisive_evidence + ([r_ev] if r_ev else []) + bound_ev
+                )
+                model_status = str(entry.get("status", "unverifiable"))
+                # The model can provide a semantic judgment, but it cannot
+                # override category-specific evidence requirements.
+                category_evidence = bool(bound_ev) and self._claim_has_category_evidence(clean_claim, p, bound_ev)
+                if model_status == "verified" and status != "contradicted":
+                    if (claim_category(clean_claim) == "execution" and p.build
+                            and (p.build.build_exit_code != 0
+                                 or (re.search(r"\b(run|ran|executed)\b", clean_claim, re.I)
+                                     and p.build.run_passed is not True))):
+                        category_evidence = False
+                    if category_evidence:
+                        status = "verified"
+                    else:
+                        status = "unverifiable"
+                elif model_status == "contradicted" and status == "contradicted":
+                    status = "contradicted"
+                elif (model_status == "contradicted" and status == "unverifiable" and category_evidence
+                      and claim_category(clean_claim) != "ownership"):
+                    # Direction is the semantic model's judgment; this gate
+                    # only admits a contradiction when its citation is exact,
+                    # scoped and suitable for this category.
+                    status = "contradicted"
+                if status in ("verified", "contradicted") and not any(
+                    ev.get("type") in _REPO_EV_TYPES and ev.get("repo") == p.repo
+                    for ev in combined
+                ):
                     status = "unverifiable"
                 refined.append({"claim": clean_claim, "status": status, "evidence": combined})
             p.claims = refined
+
+    def _claim_has_category_evidence(self, claim: str, project: ProjectAnalysis,
+                                     evidence: Sequence[Dict[str, object]]) -> bool:
+        """Validate model judgment against claim type and precise scoped spans."""
+        assert self.registry is not None
+        category = claim_category(claim)
+        if category == "quantitative":
+            return False
+        if category == "ownership":
+            if not project.forensics:
+                return False
+            for code in evidence:
+                if code.get("type") != "code" or code.get("repo") != project.repo:
+                    continue
+                path = str(code.get("path", ""))
+                if path not in project.forensics.candidate_files:
+                    continue
+                lines = self.registry.read_blob(project.repo, path).splitlines()[
+                    int(code["start_line"]) - 1:int(code["end_line"])]
+                if not any(executable_line(line) and terms(claim) & terms(line) for line in lines):
+                    continue
+                for commit_ev in evidence:
+                    if commit_ev.get("type") != "commit" or commit_ev.get("repo") != project.repo:
+                        continue
+                    matching = next((cm for cm in project.forensics.commit_messages
+                                     if str(cm["sha"]).startswith(str(commit_ev["commit"]))), None)
+                    if matching and matching["matched_identity"] and path in matching["paths"]:
+                        return True
+            return False
+        if category == "testing":
+            if not project.build or project.build.observed_test_count is None:
+                return False
+            claimed = re.search(r"\b(\d+)\s+(?:[A-Za-z0-9_.-]+\s+){0,2}tests?\b", claim, re.I)
+            if not claimed or int(claimed.group(1)) != project.build.observed_test_count:
+                return False
+            direct_result = False
+            for ev in evidence:
+                quote = ev.get("quote")
+                if ev.get("type") != "build" or ev.get("repo") != project.repo or not isinstance(quote, str):
+                    continue
+                if (re.search(r"\bRan\s+\d+\s+tests?\b|\b\d+\s+(?:passed|failed)\b|#\s*pass\s+\d+", quote, re.I)
+                        and any(quote in txt for txt in self.registry.build_texts_raw(project.repo))):
+                    direct_result = True
+            claims_success = bool(re.search(r"\b(all|passed|successful|passing)\b", claim, re.I))
+            return direct_result and not (
+                project.build.observed_test_failures and claims_success
+            )
+        if category == "execution":
+            if not project.build:
+                return False
+            if re.search(r"\b(deployed|deployment)\b", claim, re.I):
+                return False
+            return any(e.get("type") == "build" and e.get("repo") == project.repo
+                       and isinstance(e.get("quote"), str)
+                       and re.search(r"\b(success|successful|complete|completed|built|failed|error|exit code)\b",
+                                     e["quote"], re.I)
+                       and any(e["quote"] in txt for txt in self.registry.build_texts_raw(project.repo))
+                       for e in evidence)
+        relevant = []
+        for ev in evidence:
+            if ev.get("type") != "code" or ev.get("repo") != project.repo:
+                continue
+            unit = next((u for u in project.code_units if u.path == ev.get("path")), None)
+            expected = "config_build" if category == "technology" else "source"
+            if not unit or unit.category != expected:
+                continue
+            lines = self.registry.read_blob(project.repo, unit.path).splitlines()
+            span = lines[int(ev["start_line"]) - 1:int(ev["end_line"])]
+            for line in span:
+                if executable_line(line) and terms(claim) & terms(line):
+                    relevant.append(line)
+        if category == "algorithm":
+            joined = " ".join(relevant).lower()
+            cues = (("fixed", "step"), ("seed", "random"), ("seed", "replay"),
+                    ("accumulator", "step"), ("timestep", "step"))
+            return any(all(cue in joined for cue in pair) for pair in cues)
+        if category in ("technology", "feature", "architecture"):
+            return bool(relevant)
+        return False
 
     def _build_initial_notes_and_plan(self) -> None:
         assert self.registry is not None
@@ -392,7 +525,7 @@ class AIInterviewerCopilot:
                 queue.append({
                     "area": "design_reasoning",
                     "project": p.name,
-                    "question": f"Why did you choose the current design in {p.name}, and what would break first if load or input size grew 10x?",
+                    "question": f"Why did you choose the current design in {p.name}, and what would break first if load or input size grew substantially?",
                     "reason": "Levels 3 and 4 check: probes architectural trade-offs and adaptation under new constraints.",
                     "evidence": p.primary_code_evidence,
                 })
@@ -402,9 +535,9 @@ class AIInterviewerCopilot:
                 "evidence": p.primary_code_evidence,
             })
 
-        # Add job_fit probes across up to 3 JD requirements, picking the best-matching project per requirement
+        # Queue requirements in JD order. The harness turn budget limits actual coverage.
         if self.jd_reqs and self.projects:
-            for req in self.jd_reqs[:3]:
+            for req_idx, req in enumerate(self.jd_reqs):
                 req_kws = set(req.keywords)
                 best_proj = max(
                     self.projects,
@@ -418,6 +551,7 @@ class AIInterviewerCopilot:
                 ev = self.registry.filter_valid(([jd_ev] if jd_ev else []) + best_proj.primary_code_evidence)
                 queue.append({
                     "area": "job_fit",
+                    "_requirement": req_idx,
                     "project": best_proj.name,
                     "question": f"How does your work in {best_proj.name} demonstrate experience with '{req.text[:80]}'?",
                     "reason": "Maps the strongest matching project directly to a job description requirement.",
@@ -429,6 +563,8 @@ class AIInterviewerCopilot:
         deduped: List[Dict[str, object]] = []
         for item in queue:
             q_one = _one_line(str(item["question"]))
+            if inspect_untrusted_text(q_one).flagged:
+                continue
             if q_one and q_one not in seen_q:
                 seen_q.add(q_one)
                 item["question"] = q_one
@@ -439,19 +575,17 @@ class AIInterviewerCopilot:
     def _should_stop_ai_only(self) -> bool:
         if self.mode != "ai_only":
             return False
-        if len(self.turns) < 4:
-            return False
-        if not all(area in self.covered_areas for area in _ALL_AREAS):
-            return False
-        linked_names = {p.name for p in self.projects if p.repo is not None}
-        if not linked_names:
+        if len(self.asked_questions) >= MAX_QUESTIONS:
             return True
-        clear_projects = {
-            str(t.get("project"))
-            for t in self.turns
-            if t.get("signal") in ("verified", "contradicted")
-        }
-        return linked_names.issubset(clear_projects)
+        if any(a.outcome in ("unknown", "insufficient", "partial", "incorrect", "fallback")
+               for a in self.observations):
+            return False
+        supported = [a for a in self.observations if a.signal in ("verified", "contradicted")]
+        areas = {a.scope.area for a in supported}
+        projects = {a.scope.project for a in supported}
+        return (set(_ALL_AREAS).issubset(areas)
+                and all(p.name in projects for p in self.projects)
+                and all(any(a.scope.requirement == i for a in supported) for i in range(len(self.jd_reqs))))
 
     def _pick_next_queue_item(self) -> Optional[Dict[str, object]]:
         # Drop already-asked questions
@@ -466,32 +600,44 @@ class AIInterviewerCopilot:
             for item in self.question_queue:
                 if item.get("area") in uncovered:
                     return item
+        discussed = {a.scope.project for a in self.observations}
+        for item in self.question_queue:
+            if item.get("project") not in discussed:
+                return item
         return self.question_queue[0]
 
     def _infer_project_and_area(self, question: str) -> Tuple[str, str]:
         q_low = question.lower()
-        proj_name = self._current_project or (self.projects[0].name if self.projects else "")
-        for p in self.projects:
-            if p.name.lower() in q_low or (p.repo and p.repo.lower() in q_low):
-                proj_name = p.name
-                break
-        if any(k in q_low for k in ("trade-off", "tradeoff", "scale", "10x", "extend", "adapt", "why did you choose")):
-            area = "design_reasoning"
-        elif any(k in q_low for k in ("commit", "author", "teammate", "yourself", "git", "wrote", "ownership")):
+        # An override has no implicit link to the previously suggested repository.
+        named = [p for p in self.projects if any(
+            re.search(r"(?<!\w)" + re.escape(alias.lower()) + r"(?!\w)", q_low)
+            for alias in (p.name, p.repo) if alias
+        )]
+        explicit_files = [p for p in self.projects if any(names_file(question, u.path) for u in p.code_units)]
+        matches = named or explicit_files
+        if named and explicit_files:
+            matches = [p for p in named if p in explicit_files]
+        if not matches and not named and not explicit_files and len(self.projects) == 1:
+            matches = self.projects
+        project = matches[0].name if len(matches) == 1 else ""
+        if re.search(r"\b(ownership|authorship|authors?|commit\w*|teammates?|yourself|you (?:write|wrote|personally|implement))\b", q_low):
             area = "ownership"
-        elif any(k in q_low for k in ("job", "requirement", "role", "experience with")):
+        elif re.search(r"\b(job|role|requirements?|experience with)\b", q_low):
             area = "job_fit"
-        elif any(k in q_low for k in ("how ", "walk through", "step by step", "explain", "what happens", "what does")):
-            area = "understanding"
+        elif re.search(r"\b(trade.?offs?|why|choose|adapt\w*|extend\w*|instead|constraint\w*|would|scale)\b", q_low):
+            area = "design_reasoning"
         else:
-            area = self._current_area or "understanding"
-        return proj_name, area
+            area = "understanding"
+        return project, area
 
     def suggest(self) -> Dict[str, object]:
-        turn_num = len(self.turns) + 1
+        self.runtime.begin()
+        turn_num = len(self.asked_questions) + 1
         if turn_num > MAX_QUESTIONS:
             return {"question": None, "reason": "The maximum limit of 10 questions has been reached."}
 
+        if len(self.asked_questions) >= MAX_QUESTIONS:
+            return {"question": None, "reason": "The maximum limit of 10 questions has been reached."}
         if self._should_stop_ai_only():
             return {
                 "question": None,
@@ -501,11 +647,19 @@ class AIInterviewerCopilot:
         if self._pending_follow_up is not None:
             fu = self._pending_follow_up
             self._pending_follow_up = None
-            if fu["question"] not in self.asked_questions:
+            remaining = MAX_QUESTIONS - len(self.turns)
+            # Leave room for each uncovered area and each unasked project.
+            unasked = {p.name for p in self.projects} - {a.scope.project for a in self.observations}
+            needed = len(set(_ALL_AREAS) - self.covered_areas) + len(unasked)
+            if remaining > needed and fu["question"] not in self.asked_questions:
                 self.current_suggestion = fu
                 return self._format_suggestion(fu)
 
         candidate_q = self._pick_next_queue_item()
+        if candidate_q is None:
+            # A null LLM recommendation is not authoritative. Continue with a
+            # deterministic uncovered project/area probe when one is possible.
+            candidate_q = self._fallback_coverage_question()
         if candidate_q is None:
             return {
                 "question": None,
@@ -513,11 +667,10 @@ class AIInterviewerCopilot:
             }
 
         # Optional LLM refinement for context-aware question generation
-        if self._llm_active() and self.binder is not None:
+        if (self._llm_active() and self.binder is not None and candidate_q["area"] != "job_fit"
+                and not self.injection_sources):
             proj_name = str(candidate_q.get("project", ""))
-            allowed = list(self._project_eids.get(proj_name, []))
-            if candidate_q.get("area") == "job_fit":
-                allowed.extend(self._jd_eids[:2])
+            allowed = list(self._project_eids.get(proj_name, []))[:12]
             if allowed:
                 try:
                     sys_p, usr_p, schema = build_question_prompt(
@@ -530,19 +683,16 @@ class AIInterviewerCopilot:
                         allowed_ids=allowed,
                         mode=self.mode,
                     )
-                    out = self.llm_client.generate_json(sys_p, usr_p, schema)
+                    out = self.runtime.generate(sys_p, usr_p, schema)
                     q_raw = out.get("question")
-                    if q_raw is None:
-                        if self.mode == "ai_only" and len(self.turns) >= 4:
-                            return {
-                                "question": None,
-                                "reason": _one_line(str(out.get("reason", "Interview evidence is sufficient."))),
-                            }
-                    else:
+                    if q_raw is not None:
                         q_line = _one_line(str(q_raw))
                         r_line = _one_line(str(out.get("reason", candidate_q["reason"])))
-                        ev = self.binder.resolve(out.get("evidence_ids", [])) or candidate_q.get("evidence", [])
-                        if q_line and q_line not in self.asked_questions:
+                        ev = self.binder.resolve_scoped(out.get("evidence_ids", []), allowed) or candidate_q.get("evidence", [])
+                        if (q_line and q_line not in self.asked_questions
+                                and not inspect_untrusted_text(q_line + " " + r_line).flagged
+                                and not any(p.name != proj_name and p.name.lower() in q_line.lower() for p in self.projects)
+                                and (terms(q_line) & terms(candidate_q["question"]) or proj_name.lower() in q_line.lower())):
                             refined = {
                                 "question": q_line,
                                 "reason": r_line,
@@ -554,10 +704,65 @@ class AIInterviewerCopilot:
                             self.current_suggestion = refined
                             return self._format_suggestion(refined)
                 except Exception as exc:
-                    _log_stderr(f"suggest fallback: {exc}")
+                    self.runtime.failed("suggest", exc)
 
         self.current_suggestion = candidate_q
         return self._format_suggestion(candidate_q)
+
+    def _fallback_coverage_question(self) -> Optional[Dict[str, object]]:
+        remaining_projects = [p for p in self.projects
+                              if p.name not in {a.scope.project for a in self.observations}]
+        if remaining_projects:
+            p = remaining_projects[0]
+            return {"area": "understanding", "project": p.name,
+                    "question": f"Walk through one core implementation path in {p.name} and identify the code that performs it.",
+                    "reason": "Deterministic project coverage probe; semantic recommendation was empty.",
+                    "evidence": p.primary_code_evidence}
+        uncovered = [area for area in _ALL_AREAS if area not in self.covered_areas]
+        unasked_requirements = [
+            i for i in range(len(self.jd_reqs))
+            if not any(a.scope.requirement == i for a in self.observations)
+        ]
+        if unasked_requirements and self.projects:
+            index = unasked_requirements[0]
+            req = self.jd_reqs[index]
+            p = max(self.projects, key=lambda item: (item.relevance_score, item.name))
+            return {"area": "job_fit", "project": p.name,
+                    "question": f"How does your work in {p.name} demonstrate '{req.text[:100]}'?",
+                    "reason": "Deterministic uncovered job requirement probe.",
+                    "evidence": p.primary_code_evidence, "_requirement": index}
+        if uncovered and self.projects:
+            area = uncovered[0]
+            p = self.projects[0]
+            question = {
+                "ownership": f"Which specific part of {p.name} did you personally implement, and how can we verify the boundary?",
+                "understanding": f"Explain one concrete execution path in {p.name} from input to output.",
+                "design_reasoning": f"What trade-off shaped the design of {p.name}, and how would you adapt it under a new constraint?",
+                "job_fit": None,
+            }.get(area)
+            if question:
+                return {"area": area, "project": p.name, "question": question,
+                        "reason": "Deterministic uncovered rubric area probe.",
+                        "evidence": p.primary_code_evidence}
+        uncertain = [a for a in self.observations
+                     if a.outcome in ("unknown", "insufficient", "partial", "fallback")]
+        if uncertain:
+            prior = uncertain[-1]
+            project = next((p for p in self.projects if p.name == prior.scope.project), None)
+            if project:
+                probes = [
+                    f"Can you clarify the specific implementation step in {project.name} that answers: {prior.scope.question[:110]}",
+                    f"Which function or test in {project.name} would you use to demonstrate your answer, and what does it do?",
+                    f"What additional evidence or detail would resolve the uncertainty about your answer for {project.name}?",
+                ]
+                question = next((q for q in probes if q not in self.asked_questions), None)
+                if question:
+                    return {"area": prior.scope.area, "project": project.name,
+                            "question": question,
+                            "reason": "Deterministic clarification probe for an unresolved or uncertain answer.",
+                            "evidence": project.primary_code_evidence,
+                            "_requirement": prior.scope.requirement}
+        return None
 
     def _format_suggestion(self, item: Dict[str, object]) -> Dict[str, object]:
         reply: Dict[str, object] = {
@@ -573,6 +778,10 @@ class AIInterviewerCopilot:
 
     def asked(self, question: str) -> Dict[str, object]:
         q_norm = _one_line(normalize_whitespace(question))
+        if len(self.asked_questions) != len(self.turns):
+            raise ValueError("record the outstanding answer before asking another question")
+        if len(self.asked_questions) >= MAX_QUESTIONS:
+            raise ValueError("question limit reached")
         self.current_question = q_norm
         self.asked_questions.append(q_norm)
 
@@ -594,143 +803,134 @@ class AIInterviewerCopilot:
             self._current_project = proj
             self._current_area = area
 
+        self._current_req = None
+        if self._current_area == "job_fit":
+            if matched_suggestion:
+                self._current_req = queue_item.get("_requirement")
+            else:
+                matched = [i for i, req in enumerate(self.jd_reqs) if req.text.lower() in q_norm.lower()]
+                if len(matched) == 1:
+                    self._current_req = matched[0]
         self.covered_areas.add(self._current_area)
         return {}
 
+    def _evaluate(self, scope, project, requirement):
+        """Model observations are tentative until scoped to this exact question and repository."""
+        recent = [
+            f"Turn {a.scope.turn}: {a.scope.question[:140]} | {a.scope.answer[:240]} | {a.outcome}"
+            for a in self.observations if a.scope.project == scope.project and a.outcome != "blocked"
+        ]
+        prompt = build_answer_eval_prompt(
+            scope.turn, scope.question, scope.answer, scope.project, scope.area,
+            self.binder, scope.allowed, self.mode, history="\n".join(recent)[-1100:],
+        )
+        raw = self.runtime.generate(*prompt)
+        if raw["injection_detected"]:
+            return Assessment(scope, "blocked", "Untrusted instruction detected. Scoring withheld.", ())
+        if raw["outcome"] in ("unknown", "insufficient"):
+            if raw["demonstration"] != "none" or raw["contribution"] != "unspecified" or raw["reasoning_quotes"]:
+                raise ValueError("contradictory observation")
+            if raw["code_quote"] or raw["answer_quote"]:
+                raise ValueError("citations supplied for an unsupported judgment")
+            # An abstention cannot receive a rubric level or ownership credit.
+            # Allowed, structurally valid IDs are redundant, so discard them
+            # only after proving every reference belongs to this exact scope.
+            redundant_ids = list(raw["evidence_ids"])
+            if redundant_ids:
+                self.binder.resolve_scoped(redundant_ids, scope.allowed)
+                self.runtime.normalizations.append({
+                    "type": "allowed_abstention_citations_removed",
+                    "turn": scope.turn,
+                    "outcome": raw["outcome"],
+                    "evidence_ids": redundant_ids,
+                    "reason": "validated unknown/insufficient assessment has no quotes or technical claim",
+                })
+            return Assessment(scope, raw["outcome"], "Insufficient support for a technical judgment.", ())
+        return validate_observation(scope, raw, self.binder, project, requirement)
+
     def record(self, candidate_answer: str) -> Dict[str, object]:
         assert self.registry is not None and self.binder is not None
+        self.runtime.begin()
         turn = len(self.turns) + 1
+        if turn > MAX_QUESTIONS or len(self.asked_questions) != turn:
+            raise ValueError("record requires an unanswered question within the interview limit")
         self.registry.record_answer(turn, candidate_answer)
-        ans_ev = self.registry.make_answer_evidence(turn)
-        ans_eid = (
-            self.binder.add(ans_ev, candidate_answer[:240], untrusted=True)
-            if ans_ev is not None
-            else None
-        )
-        inj = inspect_untrusted_text(candidate_answer)
-        words = [w for w in normalize_whitespace(candidate_answer).split(" ") if w]
-        word_count = len(words)
-
-        assessment: str
-        follow_up: Optional[str] = None
-        signal = "unclear"
-        level: Optional[int] = None
-        feedback_ev: List[Dict[str, object]] = [ans_ev] if ans_ev is not None else []
-        note_ev: List[Dict[str, object]] = [ans_ev] if ans_ev is not None else []
-
-        if word_count == 0:
-            assessment = f"Turn {turn} received an empty answer to '{self.current_question[:80]}'."
-            follow_up = "No answer was provided; could you explain your approach to that part of the project?"
-        elif self._llm_active():
-            allowed = list(self._project_eids.get(self._current_project, []))
-            if self._current_area == "job_fit":
-                allowed.extend(self._jd_eids[:2])
-            if ans_eid:
-                allowed.append(ans_eid)
-            # Deduplicate while preserving order
-            allowed = list(dict.fromkeys(allowed))
+        answer = self.registry.make_answer_evidence(turn, candidate_answer)
+        proj = next((p for p in self.projects if p.name == self._current_project), None)
+        req = self.jd_reqs[self._current_req] if self._current_req is not None else None
+        injection = any(inspect_untrusted_text(s).flagged for s in (
+            candidate_answer, self.current_question, self._current_project, req.text if req else "",
+            proj.repo if proj and proj.repo else "",
+        ))
+        allowed = []
+        if (self._llm_active() and proj and answer and not injection and not abstains(candidate_answer)
+                and len(candidate_answer) <= 6000 and len(self.current_question) <= 1200):
             try:
-                sys_p, usr_p, schema = build_answer_eval_prompt(
-                    turn=turn,
-                    actual_question=self.current_question,
-                    candidate_answer=candidate_answer,
-                    project_name=self._current_project,
-                    target_area=self._current_area,
-                    binder=self.binder,
-                    allowed_ids=allowed,
-                    mode=self.mode,
+                allowed = self.binder.answer_sources(
+                    proj, self.current_question, candidate_answer, req, self._current_area, self.runtime.deadline
                 )
-                out = self.llm_client.generate_json(sys_p, usr_p, schema)
-                assessment = _one_line(str(out["assessment"]))
-                if inj.flagged and "untrusted" not in assessment.lower() and "instruction" not in assessment.lower():
-                    assessment += (
-                        f" (Instruction-like text [{', '.join(inj.matched_rules)}] ignored as untrusted input.)"
-                    )
-                raw_fu = out.get("follow_up")
-                follow_up = _one_line(str(raw_fu)) if isinstance(raw_fu, str) and raw_fu.strip() else None
-                self._current_area = str(out.get("area", self._current_area))
-                self.covered_areas.add(self._current_area)
-                raw_lvl = out.get("level")
-                level = raw_lvl if isinstance(raw_lvl, int) and not isinstance(raw_lvl, bool) and 1 <= raw_lvl <= 4 else None
-                signal = str(out.get("signal", "unclear"))
-                bound = self.binder.resolve(out.get("evidence_ids", []))
-                combined = self.registry.filter_valid(([ans_ev] if ans_ev else []) + bound)
-                feedback_ev = combined
-                note_ev = combined
+            except TimeoutError as exc:
+                self.runtime.failed(f"retrieval turn {turn}", exc)
+                allowed = []
+            if req:
+                allowed.append(self.binder.add(self.registry.make_jd_evidence(req.quote), req.text))
+            allowed.append(self.binder.add(answer, candidate_answer))
+
+        scope = TurnScope(self.registry, turn, self.current_question, candidate_answer,
+                          self._current_project, proj.repo if proj else None, self._current_area,
+                          self._current_req, tuple(i for i in allowed if i))
+        if injection:
+            observation = Assessment(scope, "blocked", "Untrusted instruction detected. Scoring withheld.", ())
+        elif not candidate_answer.strip():
+            observation = Assessment(scope, "empty", "No answer was supplied.", ())
+        elif abstains(candidate_answer):
+            observation = Assessment(scope, "unknown", "Candidate explicitly reported uncertainty.", ())
+        elif len(candidate_answer) > 6000 or len(scope.question) > 1200:
+            observation = Assessment(scope, "insufficient", "Input exceeds the evaluation context budget.", ())
+        elif not self._llm_active():
+            observation = Assessment(scope, "fallback", self.runtime.diagnostic() + " Technical accuracy unassessed.", ())
+        elif (not proj or not self.binder.ids_of_types(["code"], scope.allowed)
+              or (scope.area == "job_fit" and req is None)):
+            observation = Assessment(scope, "insufficient", "Missing an unambiguous project, source span or requirement.", ())
+        else:
+            try:
+                observation = self._evaluate(scope, proj, req)
             except Exception as exc:
-                _log_stderr(f"record fallback on turn {turn}: {exc}")
-                assessment, follow_up = self._deterministic_record_feedback(turn, word_count, inj)
-        else:
-            assessment, follow_up = self._deterministic_record_feedback(turn, word_count, inj)
+                self.runtime.failed(f"turn {turn}", exc)
+                observation = Assessment(
+                    scope, "fallback", "Semantic assessment rejected. " + self.runtime.diagnostic(), ()
+                )
 
-        has_repo = any(e.get("type") in _REPO_EV_TYPES for e in note_ev)
-        has_ans = any(e.get("type") == "answer" for e in note_ev)
-        if signal in ("verified", "contradicted") and has_repo and has_ans:
-            self.note_ledger[signal].append({
-                "text": f"Turn {turn} ({self._current_project or 'general'}, {self._current_area}): {assessment}",
-                "evidence": note_ev,
-            })
-        else:
-            self.note_ledger["unclear"].append({
-                "text": f"Turn {turn} ({self._current_project or 'general'}, {self._current_area}): {assessment}",
-                "evidence": note_ev,
-            })
-
-        last_was_fu = bool(self.turns and self.turns[-1].get("is_follow_up"))
-        current_was_fu = bool(self.current_suggestion and self.current_suggestion.get("_is_follow_up"))
-        if (
-            follow_up
-            and follow_up not in self.asked_questions
-            and self.mode == "ai_only"
-            and signal == "unclear"
-            and not inj.flagged
-            and not current_was_fu
-            and not last_was_fu
-            and len(self.turns) + 1 < MAX_QUESTIONS
-        ):
-            self._pending_follow_up = {
-                "question": follow_up,
-                "reason": f"Follow-up on turn {turn} to clarify technical depth.",
-                "area": self._current_area,
-                "project": self._current_project,
-                "evidence": feedback_ev,
-                "_is_follow_up": True,
-            }
-
-        self.turns.append({
-            "turn": turn,
-            "question": self.current_question,
-            "was_override": self._current_was_override,
-            "is_follow_up": current_was_fu,
-            "project": self._current_project,
-            "area": self._current_area,
-            "word_count": word_count,
-            "assessment": assessment,
-            "signal": signal,
-            "level": level,
-            "answer_ev": ans_ev,
-            "answer_eid": ans_eid,
-            "injection_flagged": inj.flagged,
+        self.observations.append(observation)
+        signal = observation.signal
+        evidence = list(observation.evidence)
+        if not evidence and answer:
+            evidence = [answer]
+        assessment = f"{observation.outcome.capitalize()}: {observation.explanation}"
+        follow_up = observation.follow_up
+        if observation.level is None or observation.outcome == "partial":
+            follow_up = follow_up or "Which specific function or test demonstrates that behavior, and how?"
+        self.note_ledger[signal].append({
+            "text": f"Turn {turn} ({scope.project or 'unresolved project'}, {scope.area}): {assessment}",
+            "evidence": evidence,
         })
-
-        feedback: Dict[str, object] = {"assessment": assessment, "follow_up": follow_up}
-        if feedback_ev:
-            feedback["evidence"] = feedback_ev
-        return feedback
-
-    def _deterministic_record_feedback(self, turn: int, word_count: int, inj: object) -> Tuple[str, Optional[str]]:
-        if getattr(inj, "flagged", False):
-            rules = ", ".join(getattr(inj, "matched_rules", []))
-            return (
-                f"Turn {turn} recorded ({word_count} words); instruction-like text ({rules}) "
-                f"was ignored as untrusted candidate input.",
-                "Please explain the concrete implementation details and file behavior directly.",
-            )
-        return (
-            f"Turn {turn} recorded ({word_count} words) against question '{self.current_question[:80]}'. "
-            f"Pending semantic LLM scoring integration.",
-            None,
-        )
+        current_was_fu = bool(self.current_suggestion and self.current_suggestion.get("_is_follow_up"))
+        if (follow_up and follow_up not in self.asked_questions and self.mode == "ai_only"
+                and signal == "unclear" and not current_was_fu and observation.outcome != "blocked"
+                and turn < MAX_QUESTIONS and scope.project
+                and not inspect_untrusted_text(follow_up).flagged):
+            self._pending_follow_up = {
+                "question": follow_up, "reason": f"Clarify the missing evidence from turn {turn}.",
+                "area": scope.area, "project": scope.project, "_requirement": scope.requirement,
+                "evidence": evidence, "_is_follow_up": True,
+            }
+        self.turns.append({
+            "turn": turn, "question": scope.question, "was_override": self._current_was_override,
+            "is_follow_up": current_was_fu, "project": scope.project, "area": scope.area,
+            "assessment": assessment if observation.outcome != "blocked" else "Untrusted input omitted.",
+            "signal": signal, "answer_ev": answer,
+        })
+        return {"assessment": assessment, "follow_up": follow_up, "evidence": evidence}
 
     def notes(self) -> Dict[str, List[Dict[str, object]]]:
         answered = any(bool(t.get("answer_ev")) for t in self.turns)
@@ -757,53 +957,16 @@ class AIInterviewerCopilot:
             "unclear": unclear_out,
         }
 
+    def _evaluation_summary(self) -> str:
+        evaluated = sum(bool(a.evidence) for a in self.observations)
+        return (f"{self.runtime.diagnostic()} {evaluated}/{len(self.observations)} turn(s) "
+                "had a validated technical judgment.")
+
     def report(self) -> Dict[str, object]:
         assert self.registry is not None and self.binder is not None
-        llm_synthesis: Optional[Dict[str, object]] = None
-        answered = any(bool(t.get("answer_ev")) for t in self.turns)
-
-        if self._llm_active() and answered:
-            projects_meta = [
-                {
-                    "name": p.name,
-                    "repo": p.repo,
-                    "build_status": p.build_status,
-                    "is_multi_author": p.forensics.is_multi_author if p.forensics else False,
-                    "total_commits": p.forensics.total_commits if p.forensics else 0,
-                    "contradicted_claims": sum(1 for c in p.claims if c["status"] == "contradicted"),
-                }
-                for p in self.projects
-            ]
-            allowed: List[str] = []
-            for p in self.projects:
-                allowed.extend(self._project_eids.get(p.name, [])[:5])
-            allowed.extend(self._jd_eids[:6])
-            for t in self.turns:
-                if t.get("answer_eid"):
-                    allowed.append(str(t["answer_eid"]))
-            allowed = list(dict.fromkeys(allowed))
-
-            try:
-                sys_p, usr_p, schema = build_report_synthesis_prompt(
-                    projects_meta=projects_meta,
-                    jd_requirements=[r.text for r in self.jd_reqs],
-                    turns_meta=self.turns,
-                    binder=self.binder,
-                    allowed_ids=allowed,
-                )
-                llm_synthesis = self.llm_client.generate_json(sys_p, usr_p, schema)
-            except Exception as exc:
-                _log_stderr(f"report synthesis fallback: {exc}")
-                llm_synthesis = None
-
         result = build_final_report(
-            projects=self.projects,
-            jd_reqs=self.jd_reqs,
-            turns=self.turns,
-            note_ledger=self.note_ledger,
-            registry=self.registry,
-            llm_synthesis=llm_synthesis,
-            binder=self.binder,
+            self.projects, self.jd_reqs, self.observations, self.registry,
+            self._evaluation_summary(),
         )
         if resource is not None:
             peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

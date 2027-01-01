@@ -1,10 +1,10 @@
-"""Standardized T4 GPU benchmark across Qwen2.5 Q4_K_M GGUF candidates via llama-cpp-python.
+"""Standardized T4 GPU benchmark across pinned Qwen2.5 GGUF candidates via llama-cpp-python.
 
 Measures cold-start load latency, per-method inference latency, peak VRAM & RAM,
 structured JSON schema adherence, code/evidence reasoning accuracy, prompt-injection
 resistance, and 2-run deterministic reproducibility under identical workloads.
 
-Usage on Kaggle T4 (after installing llama-cpp-python + huggingface_hub):
+Usage on Kaggle T4 (stage each pinned file before running; this script is offline):
     python benchmarks/benchmark_qwen25_t4.py --out docs/benchmarks/t4_qwen25_results.json
 
 Local dry-run verification (no GPU/weights required):
@@ -13,11 +13,13 @@ Local dry-run verification (no GPU/weights required):
 
 import argparse
 import gc
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 try:
@@ -36,17 +38,22 @@ MODEL_SPECS: List[Dict[str, str]] = [
     {
         "name": "Qwen2.5-Coder-7B-Instruct",
         "repo_id": "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
-        "filename": "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
-    },
-    {
-        "name": "Qwen2.5-7B-Instruct",
-        "repo_id": "Qwen/Qwen2.5-7B-Instruct-GGUF",
-        "filename": "qwen2.5-7b-instruct-q4_k_m.gguf",
+        "filename": "qwen2.5-coder-7b-instruct-q5_k_m.gguf",
+        "revision": "13fb94bfda8c8cf22497dc57b78f391a9acb426a",
+        "sha256": "586844eac4d6d6321689f0192c8aa8e69cd8625974a5cc2d925b1a03366e4d16",
     },
     {
         "name": "Qwen2.5-Coder-3B-Instruct",
         "repo_id": "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF",
         "filename": "qwen2.5-coder-3b-instruct-q4_k_m.gguf",
+        "revision": "aebf6a0f72261b12fb8199bc580fe172fe86c901",
+        "sha256": "724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7",
+    },
+    {
+        "name": "Qwen2.5-7B-Instruct",
+        "repo_id": "Qwen/Qwen2.5-7B-Instruct-GGUF",
+        "filename": "qwen2.5-7b-instruct-q3_k_m.gguf",
+        "revision": "bb5d59e06d9551d752d08b292a50eb208b07ab1f",
     },
 ]
 
@@ -231,13 +238,24 @@ def _mock_runner(workload: Dict[str, Any]) -> str:
     })
 
 
-def _llama_runner_factory(spec: Dict[str, str], n_ctx: int = 4096, seed: int = 42) -> tuple:
-    from huggingface_hub import hf_hub_download
+def _llama_runner_factory(
+    spec: Dict[str, str], model_dir: str, n_ctx: int = 4096, seed: int = 42,
+    max_tokens: int = 384,
+) -> tuple:
+    model_path = os.path.join(model_dir, spec["filename"])
+    if not os.path.isfile(model_path):
+        raise FileNotFoundError(
+            f"Offline benchmark model missing: {model_path}; stage the pinned revision before execution."
+        )
+    expected_sha = spec.get("sha256")
+    if expected_sha:
+        digest = hashlib.sha256()
+        with open(model_path, "rb") as model_file:
+            for block in iter(lambda: model_file.read(8 * 1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest().lower() != expected_sha.lower():
+            raise ValueError(f"Offline benchmark model SHA-256 mismatch: {model_path}")
     from llama_cpp import Llama
-
-    t0 = time.monotonic()
-    model_path = hf_hub_download(repo_id=spec["repo_id"], filename=spec["filename"])
-    download_s = time.monotonic() - t0
 
     t1 = time.monotonic()
     llm = Llama(
@@ -259,12 +277,12 @@ def _llama_runner_factory(spec: Dict[str, str], n_ctx: int = 4096, seed: int = 4
             top_p=1.0,
             top_k=1,
             seed=seed,
-            max_tokens=384,
+            max_tokens=max_tokens,
             response_format={"type": "json_object", "schema": workload["schema"]},
         )
         return res["choices"][0]["message"]["content"]
 
-    return run_workload, llm, round(download_s, 3), round(load_s, 3)
+    return run_workload, llm, 0.0, round(load_s, 3)
 
 
 def benchmark_model(
@@ -272,6 +290,8 @@ def benchmark_model(
     dry_run: bool = False,
     n_ctx: int = 4096,
     seed: int = 42,
+    model_dir: Optional[str] = None,
+    max_tokens: int = 384,
 ) -> Dict[str, Any]:
     """Run all standardized workloads twice on one model and collect metrics."""
     llm_handle = None
@@ -280,7 +300,11 @@ def benchmark_model(
         download_s = 0.0
         load_s = 0.0
     else:
-        run_fn, llm_handle, download_s, load_s = _llama_runner_factory(spec, n_ctx=n_ctx, seed=seed)
+        if not model_dir:
+            raise ValueError("Real inference requires --model-dir with all pinned GGUF files already staged.")
+        run_fn, llm_handle, download_s, load_s = _llama_runner_factory(
+            spec, model_dir=model_dir, n_ctx=n_ctx, seed=seed, max_tokens=max_tokens
+        )
 
     workload_results: List[Dict[str, Any]] = []
     latencies: List[float] = []
@@ -326,11 +350,19 @@ def benchmark_model(
             "reproducible": repro_ok,
             "sample_output": outputs[0],
         })
+        print(
+            f"  {spec['name']}: workload {len(workload_results)}/{len(WORKLOADS)} "
+            f"{wl['id']} mean={sum(wl_times) / len(wl_times):.3f}s json={parsed_ok} check={reason_ok} repro={repro_ok}",
+            flush=True,
+        )
 
     vram_mb = _gpu_vram_mb()
     ram_mb = _peak_ram_mb()
 
     if llm_handle is not None:
+        close = getattr(llm_handle, "close", None)
+        if callable(close):
+            close()
         del llm_handle
         gc.collect()
 
@@ -338,7 +370,11 @@ def benchmark_model(
         "model": spec["name"],
         "repo_id": spec["repo_id"],
         "filename": spec["filename"],
+        "revision": spec["revision"],
+        "sha256_expected": spec.get("sha256"),
         "dry_run": dry_run,
+        "n_ctx": n_ctx,
+        "max_tokens": max_tokens,
         "download_seconds": download_s,
         "cold_load_seconds": load_s,
         "mean_turn_seconds": round(sum(latencies) / len(latencies), 4) if latencies else 0.0,
@@ -352,27 +388,74 @@ def benchmark_model(
     }
 
 
+def _save_result(path: str, payload: Dict[str, Any]) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_path, path)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Benchmark Qwen2.5 GGUF models on T4.")
     parser.add_argument("--dry-run", action="store_true", help="Run with mock outputs without downloading GGUF models.")
     parser.add_argument("--out", default="runs/qwen25_t4_benchmark.json", help="Output JSON path.")
     parser.add_argument("--n-ctx", type=int, default=4096)
+    parser.add_argument("--max-tokens", type=int, default=384,
+                        help="Per-call output ceiling; default is unchanged, smaller values can be compared explicitly.")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--model-dir", default=os.environ.get("AI_IV_BENCH_MODEL_DIR"),
+                        help="Directory containing all pinned GGUF files; no runtime downloads are performed.")
     args = parser.parse_args(argv)
+    if args.n_ctx < 512 or not 1 <= args.max_tokens < args.n_ctx:
+        parser.error("require --n-ctx >= 512 and 1 <= --max-tokens < --n-ctx")
 
-    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    results = [
-        benchmark_model(spec, dry_run=args.dry_run, n_ctx=args.n_ctx, seed=args.seed)
-        for spec in MODEL_SPECS
-    ]
+    started = time.monotonic()
+    results: List[Dict[str, Any]] = []
     payload = {
+        "status": "running",
+        "complete": False,
+        "started_utc": datetime.now(timezone.utc).isoformat(),
+        "elapsed_seconds": 0.0,
         "seed": args.seed,
         "n_ctx": args.n_ctx,
+        "max_tokens": args.max_tokens,
         "dry_run": args.dry_run,
         "models": results,
     }
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
+    _save_result(args.out, payload)
+
+    try:
+        for spec in MODEL_SPECS:
+            result = benchmark_model(spec, dry_run=args.dry_run, n_ctx=args.n_ctx, seed=args.seed,
+                                     model_dir=args.model_dir, max_tokens=args.max_tokens)
+            results.append(result)
+            payload["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            payload["models"] = results
+            _save_result(args.out, payload)
+            print(f"Completed {len(results)}/{len(MODEL_SPECS)}: {result['model']}", flush=True)
+    except BaseException as exc:
+        payload.update({
+            "status": "incomplete",
+            "complete": False,
+            "finished_utc": datetime.now(timezone.utc).isoformat(),
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "failure": {"type": type(exc).__name__, "message": str(exc)[:1000]},
+            "models": results,
+        })
+        _save_result(args.out, payload)
+        raise
+    payload.update({
+        "status": "complete",
+        "complete": True,
+        "finished_utc": datetime.now(timezone.utc).isoformat(),
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+    })
+    _save_result(args.out, payload)
 
     for r in results:
         print(

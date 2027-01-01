@@ -3,6 +3,56 @@ starter-kit/
 
 # Harness run outputs
 runs/
+git_status.txt
+
+# Local release and Kaggle validation archives
+*.zip
+IICPC_Kaggle_Validation*.zip
+IICPC_P0*.zip
+
+# Private inputs, traces, experiments and previous releases
+/data/
+/candidates/
+/experiments/
+/doc/RELEASE_STATUS.md
+/docs/*.md
+/notebooks/*.ipynb
+!/notebooks/kaggle_submission.ipynb
+/requirements-kaggle.txt
+/benchmarks/evaluation_quality.py
+/benchmarks/extract_latency.py
+/benchmarks/gpu_positive_control.py
+/benchmarks/package_*.py
+/tests/test_evaluation_quality.py
+/tests/test_focused_validation.py
+/tests/test_gpu_positive_control.py
+/tests/test_offline_packaging.py
+*.log
+*.tar
+*.tar.gz
+*.7z
+*.patch
+*.diff
+*.tmp
+*.bak
+.ipynb_checkpoints/
+
+# Organizer-provided specification is not redistributed in Git.
+docs/competition/*.pdf
+
+# Local secrets/configuration
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+secrets.json
+*.p12
+*.pfx
+kaggle.json
+.netrc
+.aws/
+.ssh/
 
 # Python artifacts
 __pycache__/
@@ -15,9 +65,18 @@ __pycache__/
 .venv/
 venv/
 
-# Local downloaded GGUF models & caches (Docker bakes pinned weights at build time)
+# Local downloaded GGUF weights & caches; keep only public pinned model metadata.
 models/
+!models/
+models/*
+!models/MODEL_SOURCE.txt
+!models/qwen2.5-coder-7b-instruct-q5_k_m.gguf.sha256
 *.gguf
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
 .cache/
 
 # OS / Editor

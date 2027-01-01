@@ -6,6 +6,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from src.evidence.registry import EvidenceRegistry, normalize_whitespace
+from src.llm.evidence_binder import executable_line, terms
 from src.forensics.repo_forensics import BuildForensics, RepoForensics
 
 
@@ -29,6 +30,8 @@ class JDRequirement:
     quote: str
     tier: str  # "must_have", "nice_to_have", or "general"
     keywords: List[str]
+    requirement_id: str = ""
+    explicit: bool = True
 
 
 @dataclass
@@ -101,7 +104,7 @@ _TODO_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(?:todo|to-do|roadmap|planned|futur
 
 
 def extract_jd_requirements(jd_text: str) -> List[JDRequirement]:
-    """Extract concrete requirements and exact JD quotes with tier metadata."""
+    """Extract stable, deduplicated requirements from list and prose formats."""
     lines = jd_text.splitlines()
     reqs: List[JDRequirement] = []
     in_req = False
@@ -134,28 +137,69 @@ def extract_jd_requirements(jd_text: str) -> List[JDRequirement]:
                 section_lines.append((line, current_tier))
 
     if not has_req_heading:
-        for b in _collect_bullets(lines):
-            clean = _bullet_text(b) or b
-            reqs.append(JDRequirement(text=clean, quote=b, tier="general", keywords=_keywords(clean)))
-        return reqs
+        section_lines = [(line, "general") for line in lines]
+        has_req_heading = True
 
     # Preserve tier per bullet
     buf_lines: List[str] = []
     buf_tiers: List[str] = []
+    buf_explicit: List[bool] = []
     wrapped = False
     for raw_line, tier in section_lines:
-        if _bullet_text(raw_line) is not None:
+        bullet = _bullet_text(raw_line)
+        numbered = re.match(r"^\s*\d+[.)]\s+(\S.*)$", raw_line)
+        if bullet is not None or numbered:
+            item_text = bullet or numbered.group(1)
+            item_tier = tier
+            if re.search(r"\b(must|required|minimum|essential|mandatory)\b", item_text, re.I):
+                item_tier = "must_have"
+            elif re.search(r"\b(preferred|desirable|nice to have|bonus)\b", item_text, re.I):
+                item_tier = "nice_to_have"
             buf_lines.append(raw_line.strip())
-            buf_tiers.append(tier)
+            buf_tiers.append(item_tier)
+            buf_explicit.append(True)
             wrapped = True
         elif wrapped and raw_line[:1] in (" ", "\t") and raw_line.strip():
             buf_lines[-1] += " " + raw_line.strip()
         else:
             wrapped = False
+            # Prose is a requirement when it expresses a qualification or
+            # responsibility. Keep exact source text for evidence validation.
+            prose = raw_line.strip()
+            if len(_keywords(prose)) >= 3 and not _HEADING_RE.fullmatch(prose):
+                inferred_tier = tier
+                if re.search(r"\b(must|required|minimum|essential|mandatory)\b", prose, re.I):
+                    inferred_tier = "must_have"
+                elif re.search(r"\b(preferred|desirable|nice to have|bonus)\b", prose, re.I):
+                    inferred_tier = "nice_to_have"
+                buf_lines.append(prose)
+                buf_tiers.append(inferred_tier)
+                buf_explicit.append(bool(re.search(
+                    r"\b(must|required|essential|mandatory|should|need to|expected to|responsible for|"
+                    r"experience|proficient|qualification|ability to|candidates? will)\b",
+                    prose, re.I,
+                )))
 
-    for raw_b, tier in zip(buf_lines, buf_tiers):
-        clean = _bullet_text(raw_b) or raw_b
-        reqs.append(JDRequirement(text=clean, quote=raw_b, tier=tier, keywords=_keywords(clean)))
+    seen = {}
+    for raw_b, tier, explicit in zip(buf_lines, buf_tiers, buf_explicit):
+        clean = _bullet_text(raw_b) or re.sub(r"^\s*\d+[.)]\s+", "", raw_b)
+        clean = normalize_whitespace(clean)
+        key = " ".join(w.strip(".-") for w in _keywords(clean)
+                       if w not in {"must", "required", "minimum", "essential", "mandatory",
+                                    "preferred", "desirable", "bonus"})
+        if not key:
+            continue
+        if key in seen:
+            old = reqs[seen[key]]
+            priority = {"general": 0, "nice_to_have": 1, "must_have": 2}
+            if priority.get(tier, 0) > priority.get(old.tier, 0):
+                old.tier = tier
+            old.explicit = old.explicit or explicit
+            continue
+        seen[key] = len(reqs)
+        reqs.append(JDRequirement(text=clean, quote=raw_b, tier=tier,
+                                  keywords=_keywords(clean), requirement_id=f"R{len(reqs)+1}",
+                                  explicit=explicit))
     return reqs
 
 
@@ -287,6 +331,7 @@ def _classify_path(path: str) -> str:
             "makefile",
             "dockerfile",
             "package.json",
+            "requirements.txt",
             "pyproject.toml",
             "build.sh",
             "cmakelists.txt",
@@ -363,6 +408,60 @@ def _keyword_in_text(kw: str, token_set: set, blob_lower: str) -> bool:
     return kw in blob_lower
 
 
+def claim_category(text: str) -> str:
+    """Classify a claim for evidence policy; this is routing, never a verdict."""
+    low = text.lower()
+    if re.search(r"\b(owned|ownership|authored|personally|contributed|led|developed by me)\b", low):
+        return "ownership"
+    if re.search(r"\b(\d+(?:\.\d+)?\s*(?:ms|seconds?|%|x|requests|qps|users)|latency|throughput|benchmark|performance)\b", low):
+        return "quantitative"
+    if re.search(r"\b(tests?|test suite|coverage|passed|passing|validated)\b", low):
+        return "testing"
+    if re.search(r"\b(build|compiled|deployed|ran successfully|execution|executed)\b", low):
+        return "execution"
+    if re.search(r"\b(architecture|service|backend|frontend|database|pipeline|microservice|layer)\b", low):
+        return "architecture"
+    if re.search(r"\b(algorithm|fixed.?step|timestep|seeded|randomness|replay|sorting|search|consensus|cache)\b", low):
+        return "algorithm"
+    if re.search(r"\b(implemented|integrated|built|feature|functionality|supports)\b", low):
+        return "feature"
+    return "technology"
+
+
+def _claim_support_lines(claim: str, text: str, category: str) -> List[int]:
+    """Return precise candidate lines that satisfy category-specific cues.
+
+    Token overlap only retrieves candidates. Promotion requires semantic-shaped
+    structural cues below; it does not establish entailment or authorship.
+    """
+    lines = text.splitlines()
+    low = claim.lower()
+    cues = {
+        "algorithm": (r"\b(step|tick|accumulator|dt|delta|seed|random|rng|replay|algorithm|sort|search|consensus|cache)\b",),
+        "feature": (r"\b(def|function|class|return|route|handler|create|update|process|implement|execute)\b",),
+        "architecture": (r"\b(class|def|function|router|service|repository|controller|client|server|database|queue)\b",),
+        "technology": (r"\b(import|from|require|dependency|dependencies|version|package|install)\b",
+                       r"\b[A-Za-z0-9_.-]+\s*(?:==|>=|<=|~=|:)",),
+    }.get(category, ())
+    words = terms(claim)
+    candidates = []
+    for i, line in enumerate(lines, 1):
+        clean = line.strip()
+        if not executable_line(clean):
+            continue
+        line_words = terms(clean)
+        if not words.intersection(line_words):
+            continue
+        if cues and not any(re.search(cue, clean, re.I) for cue in cues):
+            continue
+        candidates.append(i)
+    # Algorithm claims require multiple distinct implementation lines, not a
+    # comment/import or a single lexical coincidence.
+    if category == "algorithm" and len(candidates) < 2:
+        return []
+    return candidates[:3]
+
+
 def _verify_claim_deterministically(
     claim_text: str,
     source_tokens: set,
@@ -382,10 +481,10 @@ def _verify_claim_deterministically(
         ev.append(r_ev)
 
     claim_kws = _keywords(claim_text)
-    claim_kw_set = set(claim_kws)
+    claim_kw_set = set(re.findall(r"[a-z0-9_]+", claim_text.lower())) - _GENERIC_CLAIM_WORDS
     # 1. Check explicit unchecked TODO contradiction (e.g., technology claimed as built but listed as [ ] TODO and absent in source)
     for todo in readme_todos:
-        todo_kws = set(_keywords(todo))
+        todo_kws = set(re.findall(r"[a-z0-9_]+", todo.lower())) - _GENERIC_CLAIM_WORDS
         overlap = claim_kw_set & todo_kws
         distinctive = [w for w in overlap if not _keyword_in_text(w, source_tokens, source_blob_lower)]
         if distinctive and len(overlap) >= 2:
@@ -400,21 +499,32 @@ def _verify_claim_deterministically(
                                 ev.append(c_ev)
                             break
             filtered = registry.filter_valid(ev)
-            if any(e.get("type") in ("code", "commit", "build") for e in filtered):
-                return "contradicted", filtered
+            # A roadmap item is not conclusive proof that a resume claim is
+            # false: it may be stale or refer to a partial implementation.
+            # Keep the exact citation as a probe and continue checking direct
+            # evidence such as a numeric result in a test log.
 
-    # 2. Check numeric test count claim vs build/run output (only if run succeeded and exact count extracted)
+    category = claim_category(claim_text)
+    # 2. Check test claims only against a parsed test result, not package commands.
     test_claim_m = re.search(r"\b(\d+)\s+(?:[A-Za-z0-9_.-]+\s+){0,2}tests?\b", claim_text, re.I)
-    if test_claim_m and build and build.observed_test_count is not None:
+    if category == "testing" and test_claim_m and build and build.observed_test_count is not None:
         claimed_n = int(test_claim_m.group(1))
-        b_ev = registry.make_build_evidence(repo_name, build.summary_quote)
+        count_quote = next((line for txt in registry.build_texts_raw(repo_name)
+                            for line in txt.splitlines() if re.search(
+                                r"\b(?:Ran\s+\d+\s+tests?|\d+\s+(?:passed|failed)|#\s*pass\s+\d+)\b", line, re.I
+                            )), None)
+        b_ev = registry.make_build_evidence(repo_name, count_quote) if count_quote else None
         if b_ev:
             ev.append(b_ev)
             filtered = registry.filter_valid(ev)
-            if claimed_n == build.observed_test_count:
-                return "verified", filtered
-            if build.observed_test_count > 0 and claimed_n >= 3 * build.observed_test_count:
+            if claimed_n != build.observed_test_count:
                 return "contradicted", filtered
+            if build.observed_test_failures and re.search(
+                r"\b(all|passed|successful|passing)\b", claim_text, re.I
+            ):
+                return "contradicted", filtered
+            if re.search(r"\b" + str(claimed_n) + r"\b", count_quote):
+                return "verified", filtered
 
     # 3. Guard against false verification when a specific named technology is absent from source/config
     named_tech = {w for w in claim_kw_set if w in _SPECIFIC_TECH_TOKENS}
@@ -422,29 +532,39 @@ def _verify_claim_deterministically(
     if missing_tech:
         return "unverifiable", registry.filter_valid(ev)
 
-    # 4. Check implementation corroboration strictly in source/test/config units (NOT README)
-    substantive_kws = [w for w in dict.fromkeys(claim_kws) if w not in _GENERIC_CLAIM_WORDS]
-    if not substantive_kws:
+    # Build/execution claims can only be verified by direct logs. A successful
+    # build says nothing about who wrote the code.
+    if category in ("ownership", "quantitative", "testing", "execution"):
         return "unverifiable", registry.filter_valid(ev)
 
-    matched_units: List[Tuple[int, CodeUnit]] = []
+    best = []
     for unit in code_units:
-        if unit.category not in ("source", "test", "config_build"):
+        if unit.category != "source":
             continue
-        blob_low = registry.read_blob(repo_name, unit.path).lower()
-        unit_tokens = set(re.findall(r"[a-z0-9_]+", blob_low))
-        hits = sum(1 for kw in substantive_kws if _keyword_in_text(kw, unit_tokens, blob_low))
-        if hits >= 2:
-            matched_units.append((hits, unit))
-
-    if matched_units:
-        matched_units.sort(key=lambda x: (-x[0], x[1].path))
-        top_unit = matched_units[0][1]
-        c_ev = registry.make_code_evidence(repo_name, top_unit.path, top_unit.summary_span[0], top_unit.summary_span[1])
-        if c_ev:
-            ev.append(c_ev)
-        if len(ev) >= 2:
-            return "verified", registry.filter_valid(ev)
+        line_nums = _claim_support_lines(claim_text, registry.read_blob(repo_name, unit.path), category)
+        if line_nums:
+            best.append((unit.path, line_nums))
+    # Technology presence is verified only by dependency manifests, never an
+    # import statement. Feature/algorithm support remains conservative and
+    # multiple cues are required to avoid arbitrary token matches.
+    if category == "technology":
+        manifests = [u for u in code_units if u.category == "config_build" and
+                     u.path.lower().endswith(("pyproject.toml", "requirements.txt", "package.json", "go.mod", "cargo.toml"))]
+        needle = next((w for w in terms(claim_text) if len(w) > 3), "")
+        best = [(u.path, _claim_support_lines(claim_text, registry.read_blob(repo_name, u.path), "technology"))
+                for u in manifests if needle and needle in registry.read_blob(repo_name, u.path).lower()]
+        best = [(p, nums) for p, nums in best if nums]
+    if best and category in ("feature", "algorithm", "architecture", "technology"):
+        # Category support is intentionally only a candidate; model judgments
+        # are separately checked against these same category rules.
+        if category in ("feature", "architecture") and len(best[0][1]) < 1:
+            return "unverifiable", registry.filter_valid(ev)
+        for path, line_nums in best[:2]:
+            for line_no in line_nums:
+                citation = registry.make_code_evidence(repo_name, path, line_no, line_no)
+                if citation:
+                    ev.append(citation)
+        return "unverifiable", registry.filter_valid(ev)
 
     return "unverifiable", registry.filter_valid(ev)
 

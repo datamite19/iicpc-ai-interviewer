@@ -75,7 +75,7 @@ class RepoForensics:
     candidate_commit_share: float
     candidate_files: Set[str]
     other_author_only_files: Set[str]
-    commit_messages: List[Dict[str, str]]
+    commit_messages: List[Dict[str, object]]
     heuristics: List[Dict[str, object]]
 
 
@@ -145,6 +145,8 @@ def analyze_repo_git(
         repo_path,
         "log",
         "main",
+        "-n",
+        "10000",
         "--numstat",
         "--format=__COMMIT__%x00%H%x00%an%x00%ae%x00%at%x00%s",
     )
@@ -253,7 +255,15 @@ def analyze_repo_git(
     ]
 
     commit_messages = [
-        {"sha": str(c["sha"]), "author": str(c["name"]), "subject": str(c["subject"])}
+        {
+            "sha": str(c["sha"]), "author": str(c["name"]), "subject": str(c["subject"]),
+            "paths": tuple(c["files"]),
+            # Never turn display-name overlap into ownership evidence. The
+            # broader identity heuristic is for choosing interview probes only.
+            "matched_identity": str(c["email"]).split("@", 1)[0].lower() in (
+                identity.email_locals | identity.handles
+            ),
+        }
         for c in commits
     ]
 
@@ -323,6 +333,9 @@ def analyze_build_log(
         failed = int(mf.group(1))
         observed_tests = passed + failed
         observed_failures = failed
+    elif m := re.search(r"\b(\d+)\s+failed,\s+(\d+)\s+passed\b", combined):
+        observed_failures = int(m.group(1))
+        observed_tests = observed_failures + int(m.group(2))
     elif m := _PYTEST_RE.search(combined):
         passed = int(m.group(1))
         failed = int(m.group(2)) if m.group(2) else 0

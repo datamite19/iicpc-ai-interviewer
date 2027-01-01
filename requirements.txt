@@ -1,4 +1,16 @@
-# Exact pinned dependencies for deterministic execution.
-# Note: Local LLM inference dependencies (e.g., llama-cpp-python) will be
-# pinned after Milestone 4 T4 GPU benchmarking is approved.
+# Runtime dependency lock for Python 3.11 / llama.cpp CUDA 12.4 wheel.
+# Includes direct and transitive Python dependencies; no runtime resolver range remains.
+attrs==24.3.0
+diskcache==5.6.3
+Jinja2==3.1.5
 jsonschema==4.23.0
+jsonschema-specifications==2024.10.1
+llama-cpp-python==0.3.37
+MarkupSafe==3.0.2
+numpy==1.26.4
+nvidia-cublas-cu12==12.4.5.8
+nvidia-cuda-runtime-cu12==12.4.127
+psutil==6.1.1
+referencing==0.35.1
+rpds-py==0.22.3
+typing-extensions==4.12.2

@@ -1,0 +1,6 @@
+Model: Qwen/Qwen2.5-Coder-7B-Instruct-GGUF
+Immutable revision: 13fb94bfda8c8cf22497dc57b78f391a9acb426a
+File: qwen2.5-coder-7b-instruct-q5_k_m.gguf
+Quantization: Q5_K_M
+Expected SHA-256: 586844eac4d6d6321689f0192c8aa8e69cd8625974a5cc2d925b1a03366e4d16
+Source: https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/blob/13fb94bfda8c8cf22497dc57b78f391a9acb426a/qwen2.5-coder-7b-instruct-q5_k_m.gguf

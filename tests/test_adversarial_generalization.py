@@ -165,8 +165,12 @@ class AdversarialGeneralizationTests(unittest.TestCase):
         self.assertEqual(linked["build_status"], "success")
         self.assertEqual(unlinked["build_status"], "unknown")
         self.assertEqual(unlinked["statements"], [])
-        # Inflated 100 tests vs 5 observed + planned GraphQL federation flagged as contradicted
-        self.assertTrue(any(c["status"] == "contradicted" for c in linked["claims"]))
+        # The exact test-count mismatch is contradicted by the run summary;
+        # a TODO alone remains unverifiable rather than proving dishonesty.
+        claims_by_text = {c["claim"]: c["status"] for c in linked["claims"]}
+        self.assertEqual(claims_by_text[
+            "Built batch parser in Python with 100 unit tests and GraphQL federation."
+        ], "contradicted")
 
         # Verify github.com handle matched git author (100% share) & run_passed=False despite build_status="success"
         reg = EvidenceRegistry(resume, jd, params["repos"], params["build_results"])
@@ -258,6 +262,8 @@ class AdversarialGeneralizationTests(unittest.TestCase):
         self.assertEqual(validate_ranking(res, [r["candidate"] for r in reports]), [])
         order = [entry["candidate"] for entry in res["ranking"]]
         self.assertEqual(order, ["strong_inconclusive_one_project", "weak_author_many_projects", "disproven_not_author"])
+        self.assertIn("Sort keys in order", res["ranking"][0]["reason"])
+        self.assertIn("candidate ID", res["ranking"][0]["reason"])
 
 
 if __name__ == "__main__":

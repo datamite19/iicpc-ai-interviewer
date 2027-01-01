@@ -1,0 +1,4 @@
+# Preserve participant documents and the verified notebook byte for byte.
+/RESEARCH.md -text
+/SOLUTION.md -text
+/notebooks/kaggle_submission.ipynb -text
